@@ -667,6 +667,10 @@ HTML_TEMPLATE = """
 </body>
 </html>
 """
-
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    # Pull the dynamic port allocated by Render, default to 5000 for local testing
+    port = int(os.environ.get("PORT", 5000))
+    
+    # Bind to 0.0.0.0 so external web traffic can actually reach the app
+    # Disabling debug mode avoids double-reloading quirks in cloud environments
+    app.run(host="0.0.0.0", port=port, debug=False)
