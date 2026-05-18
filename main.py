@@ -18,7 +18,7 @@ OPENROUTER_API_KEY = "sk-or-v1-160556acecef97460c2f04d57ae69eeb9ed76965f64ddc258
 MODEL = "openrouter/auto"
 
 # Replace this placeholder with your real key from pexels.com
-PEXELS_API_KEY = "YOUR_PEXELS_FREE_API_KEY" 
+PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
 
 VOICE_MAP = {
     "US - Male (Andrew)": "en-US-AndrewNeural",
