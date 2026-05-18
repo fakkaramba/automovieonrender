@@ -348,7 +348,7 @@ def suggest_videos():
         if not paragraph: 
             return jsonify({"videos": []})
 
-        kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
+        kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: [...]"
         search_query = call_api(kw_prompt).strip().replace('"', '')
 
         headers = {"Authorization": PEXELS_API_KEY}
@@ -401,6 +401,20 @@ def merge_video():
 @app.route('/api/status', methods=['GET'])
 def get_status(): 
     return jsonify(app_state)
+
+# Ping endpoint for diagnostics
+@app.route('/ping', methods=['GET'])
+def ping():
+    try:
+        return jsonify({
+            "status": "ok",
+            "message": "pong",
+            "is_processing": app_state.get("is_processing", False),
+            "status_text": app_state.get("status_text", "")
+        })
+    except Exception as e:
+        logger.error(f"Ping error: {str(e)}")
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 @app.route('/api/build_outline', methods=['POST'])
 def build_outline():
@@ -510,7 +524,7 @@ HTML_TEMPLATE = """
 </head>
 <body>
 <div class="container pb-5">
-    <div class="text-center my-3"><h2 class="header-title">NARRATIVE MEMORY STUDIO PRO</h2></div>
+    <div class="d-flex justify-content-between align-items-center my-3"><h2 class="header-title">NARRATIVE MEMORY STUDIO PRO</h2><span id="serverPing" class="badge bg-secondary">Server: unknown</span></div>
     
     <div class="error-alert" id="errorAlert">
         <div class="error-alert-title" id="errorAlertTitle">Error</div>
@@ -590,6 +604,28 @@ HTML_TEMPLATE = """
     function clearError() {
         const errorAlert = document.getElementById('errorAlert');
         errorAlert.classList.remove('show');
+    }
+
+    function checkPing() {
+        fetch('/ping')
+            .then(res => res.json())
+            .then(data => {
+                const pingEl = document.getElementById('serverPing');
+                if(data.status === 'ok') {
+                    pingEl.innerText = 'Server: Online';
+                    pingEl.className = 'badge bg-success';
+                } else {
+                    pingEl.innerText = 'Server: Error';
+                    pingEl.className = 'badge bg-danger';
+                    showError('Ping Error', data.message || 'Unknown ping error');
+                }
+            })
+            .catch(err => {
+                const pingEl = document.getElementById('serverPing');
+                pingEl.innerText = 'Server: Offline';
+                pingEl.className = 'badge bg-danger';
+                showError('Ping Error', err.message);
+            });
     }
 
     function loadProject() {
@@ -920,11 +956,13 @@ HTML_TEMPLATE = """
             })
             .catch(err => showError("Refresh Error", "Failed to refresh projects: " + err.message));
     }
+
+    // Run a quick ping check when the page loads
+    window.addEventListener('load', () => {
+        checkPing();
+    });
 </script>
 </body>
 </html>
-"""
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+""",
+  
