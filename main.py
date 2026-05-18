@@ -7,7 +7,8 @@ import edge_tts
 import re
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
+# Added vfx import to natively handle video looping structures
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips, vfx
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -17,8 +18,8 @@ DB_NAME = "narrative_studio_pro.db"
 OPENROUTER_API_KEY = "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"
 MODEL = "openrouter/auto"
 
-# Get a free API Key from https://www.pexels.com/api/
-PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
+# CRITICAL: Make sure to replace this placeholder with your real key from pexels.com
+PEXELS_API_KEY = "YOUR_PEXELS_FREE_API_KEY" 
 
 VOICE_MAP = {
     "US - Male (Andrew)": "en-US-AndrewNeural",
@@ -59,6 +60,8 @@ def call_api(prompt, tone="Cinematic"):
         ]
     }
     response = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=360)
+    if response.status_code != 200:
+        raise Exception(f"OpenRouter Connection Error ({response.status_code}): {response.text}")
     return response.json()["choices"][0]["message"]["content"]
 
 # --- Async TTS Worker ---
@@ -85,7 +88,7 @@ def run_outline_logic(topic, tone):
         app_state["status_text"] = "Ultra-Detailed Outline Crafted."
         app_state["current_project_id"] = project_id
     except Exception as e:
-        app_state["status_text"] = f"Error: {e}"
+        app_state["status_text"] = f"Outline Error: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
@@ -140,7 +143,7 @@ def run_chapter_logic(project_id, tone):
             conn.commit()
         app_state["status_text"] = f"Ch {next_ch} Done."
     except Exception as e:
-        app_state["status_text"] = f"Error: {e}"
+        app_state["status_text"] = f"Chapter Generation Error: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
@@ -150,13 +153,14 @@ def run_tts_logic(text, voice_name, project_id, view_mode):
         v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
         filename = f"static/Story_{project_id}_Ch{view_mode}.mp3"
         os.makedirs("static", exist_ok=True)
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(generate_audio_async(text, v_id, filename))
+        
+        # Using asyncio.run to completely manage loop initialization and destruction safely
+        asyncio.run(generate_audio_async(text, v_id, filename))
+        
         app_state["status_text"] = f"Audio Exported: {filename}"
         app_state["last_generated_audio"] = filename
     except Exception as e:
-        app_state["status_text"] = f"Audio Error: {e}"
+        app_state["status_text"] = f"Audio Error: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
@@ -174,13 +178,11 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             if not paragraph_text or not video_url:
                 continue
 
-            app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
+            app_state["status_text"] = f"Processing scene {idx + 1}/{len(storyboard_data)}..."
 
-            # 1. Generate Voiceover Audio Chunk
+            # 1. Safe implementation of the isolated audio generation worker
             audio_path = f"static/temp/audio_{project_id}_{idx}.mp3"
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
+            asyncio.run(generate_audio_async(paragraph_text, v_id, audio_path))
 
             # 2. Download Selected Video Asset
             video_path = f"static/temp/video_{project_id}_{idx}.mp4"
@@ -189,13 +191,13 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 for chunk in v_res.iter_content(chunk_size=1024*1024):
                     if chunk: f.write(chunk)
 
-            # 3. Use MoviePy to Fit & Merge Audio with Video
+            # 3. Fit & Merge Audio with Video using alternative MoviePy fx syntax
             audio_clip = AudioFileClip(audio_path)
             video_clip = VideoFileClip(video_path)
 
-            # Trim if video is too long, loop if video is too short
+            # Fixed: Use the standard video effect wrapper instead of an invalid object call
             if video_clip.duration < audio_clip.duration:
-                video_clip = video_clip.loop(duration=audio_clip.duration)
+                video_clip = video_clip.fx(vfx.loop, duration=audio_clip.duration)
             else:
                 video_clip = video_clip.subclip(0, audio_clip.duration)
 
@@ -207,21 +209,21 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             final_timeline = concatenate_videoclips(video_clips, method="compose")
             output_filename = f"static/Rendered_Project_{project_id}.mp4"
             
-            # Rendering options configured for fast web compilation performance
+            # Rendering parameters optimized for faster web compilation performance
             final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
             
-            # Clean up assets
+            # Clean up open resources safely
             for clip in video_clips:
                 clip.close()
             final_timeline.close()
 
-            app_state["status_text"] = f"Video Production Complete: {output_filename}"
+            app_state["status_text"] = f"Video Production Complete!"
             app_state["last_generated_video"] = output_filename
         else:
             app_state["status_text"] = "Pipeline Error: No valid scenes provided."
 
     except Exception as e:
-        app_state["status_text"] = f"Render Pipeline Failure: {e}"
+        app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
@@ -257,14 +259,13 @@ def get_project():
 
 @app.route('/api/suggest_videos', methods=['POST'])
 def suggest_videos():
-    if PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
+    if PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY" or not PEXELS_API_KEY:
         return jsonify({"error": "Pexels API Key missing from app.py"}), 400
         
     data = request.json
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    # Call OpenRouter to convert the paragraph into 2 highly accurate keyword terms
     kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
@@ -280,7 +281,7 @@ def suggest_videos():
                 suggestions.append({
                     "id": v['id'],
                     "preview_image": v['image'],
-                    "download_url": files[0]['link'] # Grabs mobile/optimized resolution to save memory
+                    "download_url": files[0]['link']
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
@@ -477,7 +478,7 @@ HTML_TEMPLATE = """
         if (mode === 'video') {
             document.getElementById('standardTextContainer').classList.add('d-none');
             document.getElementById('videoStudioContainer').classList.remove('d-none');
-            currentViewMode = 'content'; // Pull structural body content
+            currentViewMode = 'content';
             loadProject();
             currentViewMode = 'video';
         } else {
@@ -491,7 +492,6 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        // Split text by standard novel paragraphs, filtering headers
         localParagraphs = rawText.split('\n\n')
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
@@ -527,6 +527,12 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
+            if(data.error) {
+                buttonEl.innerText = "Error";
+                container.innerHTML = `<div class='text-danger small px-2'>${data.error}</div>`;
+                buttonEl.disabled = false;
+                return;
+            }
             buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
@@ -667,10 +673,7 @@ HTML_TEMPLATE = """
 </body>
 </html>
 """
+
 if __name__ == "__main__":
-    # Pull the dynamic port allocated by Render, default to 5000 for local testing
     port = int(os.environ.get("PORT", 5000))
-    
-    # Bind to 0.0.0.0 so external web traffic can actually reach the app
-    # Disabling debug mode avoids double-reloading quirks in cloud environments
     app.run(host="0.0.0.0", port=port, debug=False)
