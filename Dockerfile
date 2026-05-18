@@ -24,5 +24,5 @@ COPY . /app
 ENV PORT=5000
 EXPOSE 5000
 
-# Use gunicorn as the production server
-CMD ["gunicorn", "main:app", "-b", "0.0.0.0:5000", "--workers", "2"]
+# Use gunicorn as the production server. Bind to $PORT provided by hosting env (Render)
+CMD ["sh", "-c", "gunicorn main:app -b 0.0.0.0:$PORT --workers 2"]
