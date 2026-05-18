@@ -66,6 +66,15 @@ async def generate_audio_async(text, voice_id, filename):
     communicate = edge_tts.Communicate(text, voice_id)
     await communicate.save(filename)
 
+def run_async_in_thread(coro):
+    """Helper to safely run asyncio from a worker thread"""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
 # --- Background Worker Pipelines ---
 def run_outline_logic(topic, tone):
     global app_state
@@ -150,7 +159,7 @@ def run_tts_logic(text, voice_name, project_id, view_mode):
         v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
         filename = f"static/Story_{project_id}_Ch{view_mode}.mp3"
         os.makedirs("static", exist_ok=True)
-        asyncio.run(generate_audio_async(text, v_id, filename))
+        run_async_in_thread(generate_audio_async(text, v_id, filename))
         app_state["status_text"] = f"Audio Exported Successfully!"
         app_state["last_generated_audio"] = filename
     except Exception as e:
@@ -174,7 +183,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
             app_state["status_text"] = f"Compiling segment {idx + 1}/{len(storyboard_data)}..."
             audio_path = f"static/temp/audio_{project_id}_{idx}.mp3"
-            asyncio.run(generate_audio_async(paragraph_text, v_id, audio_path))
+            run_async_in_thread(generate_audio_async(paragraph_text, v_id, audio_path))
 
             video_path = f"static/temp/video_{project_id}_{idx}.mp4"
             v_res = requests.get(video_url, stream=True)
@@ -335,7 +344,10 @@ def download_docx(project_id):
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("SELECT topic FROM project WHERE id=?", (project_id,))
-        topic = cur.fetchone()[0]
+        result = cur.fetchone()
+        if not result:
+            return jsonify({"error": "Project not found"}), 404
+        topic = result[0]
         doc = Document()
         doc.add_heading(topic, 0)
         cur.execute("SELECT chapter_number, content FROM chapters WHERE project_id=? ORDER BY chapter_number", (project_id,))
