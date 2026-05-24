@@ -1,7 +1,5 @@
-flask
-requests
-edge-tts
-python-docx
-moviepy
-imageio-ffmpeg
-gunicorn
+Flask==3.0.2
+requests==2.31.0
+edge-tts==6.1.9
+moviepy==1.0.3
+python-docx==1.1.0
