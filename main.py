@@ -291,4 +291,420 @@ def merge_video():
     if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
     
     data = request.json
-    storyboard_data = data
+    storyboard_data = data.get('storyboard', [])
+    voice = data.get('voice')
+    project_id = data.get('project_id')
+
+    if not storyboard_data or not project_id:
+        return jsonify({"error": "Invalid timeline parameters"}), 400
+
+    app_state["is_processing"] = True
+    app_state["last_generated_video"] = None
+    app_state["status_text"] = "Initializing automated sequence engine..."
+
+    threading.Thread(target=run_video_generation_pipeline, args=(storyboard_data, voice, project_id), daemon=True).start()
+    return jsonify({"success": True})
+
+@app.route('/api/status', methods=['GET'])
+def get_status(): return jsonify(app_state)
+
+@app.route('/api/build_outline', methods=['POST'])
+def build_outline():
+    global app_state
+    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
+    data = request.json
+    topic, tone = data.get('topic', '').strip(), data.get('tone', 'Cinematic')
+    if not topic: return jsonify({"error": "Topic required"}), 400
+    app_state["is_processing"] = True
+    app_state["status_text"] = "Structuring 8-Beat Chapters..."
+    threading.Thread(target=run_outline_logic, args=(topic, tone), daemon=True).start()
+    return jsonify({"success": True})
+
+@app.route('/api/write_chapter', methods=['POST'])
+def write_chapter():
+    global app_state
+    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
+    data = request.json
+    project_id, tone = data.get('project_id'), data.get('tone', 'Cinematic')
+    if not project_id: return jsonify({"error": "No project selected"}), 400
+    app_state["is_processing"] = True
+    app_state["status_text"] = "Starting sequential chapter generation..."
+    threading.Thread(target=run_chapter_logic, args=(project_id, tone), daemon=True).start()
+    return jsonify({"success": True})
+
+@app.route('/api/export_audio', methods=['POST'])
+def export_audio():
+    global app_state
+    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
+    data = request.json
+    text, voice, project_id, view_mode = data.get('text', '').strip(), data.get('voice'), data.get('project_id'), data.get('view_mode', 'outline')
+    if not text or not project_id: return jsonify({"error": "No content to convert"}), 400
+    app_state["is_processing"] = True
+    app_state["status_text"] = "Rendering High-Fidelity Audio..."
+    threading.Thread(target=run_tts_logic, args=(text, voice, project_id, view_mode), daemon=True).start()
+    return jsonify({"success": True})
+
+@app.route('/download/docx/<int:project_id>')
+def download_docx(project_id):
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT topic FROM project WHERE id=?", (project_id,))
+        topic = cur.fetchone()[0]
+        doc = Document()
+        doc.add_heading(topic, 0)
+        cur.execute("SELECT chapter_number, content FROM chapters WHERE project_id=? ORDER BY chapter_number", (project_id,))
+        for num, content in cur.fetchall():
+            doc.add_heading(f"Chapter {num}", level=1)
+            doc.add_paragraph(content)
+    name = f"{topic[:20].replace(' ', '_')}.docx"
+    path = os.path.join("static", name)
+    doc.save(path)
+    return send_file(path, as_attachment=True)
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Narrative Memory Studio Pro (Ultra-Long)</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { background-color: #050508; color: #f1f1f5; font-family: sans-serif; }
+        .container { max-width: 1000px; margin-top: 20px; }
+        .card { background-color: #0f1017; border: 1px solid #1a1c24; }
+        .header-title { color: #80b3ff; font-weight: bold; }
+        .form-control, .form-select { background-color: #0a0a0f; border: 1px solid #222530; color: #fff; }
+        .form-control:focus, .form-select:focus { background-color: #12121a; border-color: #444; color: #fff; }
+        .main-display { background-color: rgba(0,0,0,0.4); color: #f1f1f1; font-family: monospace; font-size: 14px; min-height: 350px; }
+        .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
+        .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
+        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; }
+        .video-preview-card.selected { border-color: #1a9966; transform: scale(1.03); }
+    </style>
+</head>
+<body>
+<div class="container pb-5">
+    <div class="text-center my-3"><h2 class="header-title">NARRATIVE MEMORY STUDIO PRO</h2></div>
+    
+    <div class="card p-3 mb-3">
+        <div class="row g-2">
+            <div class="col-md-9"><select id="projectSelector" class="form-select" onchange="loadProject()"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1] }}</option>{% endfor %}</select></div>
+            <div class="col-md-3"><button class="btn btn-primary w-100" style="background-color: #336699;" onclick="clearForNew()">New</button></div>
+        </div>
+    </div>
+
+    <div class="card p-3 mb-3">
+        <div class="row g-2 mb-2">
+            <div class="col-md-8"><input type="text" id="topicInput" class="form-control" placeholder="Main Theme or Book Title..."></div>
+            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option><option value="Suspenseful">Suspenseful</option><option value="Inspirational">Inspirational</option></select></div>
+        </div>
+        <div class="row g-2 mb-2">
+            <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;" onclick="buildOutline()">1. Build 8-Beat Outline</button></div>
+            <div class="col-md-6"><button id="btnChapter" class="btn w-100 text-white" style="background-color: #1a9966;" onclick="writeChapter()">2. Write Massive Chapter</button></div>
+        </div>
+        <div class="row g-2">
+            <div class="col-md-6"><select id="voiceSelector" class="form-select">{% for name in voice_map.keys() %}<option value="{{ name }}">{{ name }}</option>{% endfor %}</select></div>
+            <div class="col-md-6"><button id="btnTts" class="btn w-100 text-white fw-bold" style="background-color: #ff8000;" onclick="exportAudio()">EXPORT AUDIO</button></div>
+        </div>
+    </div>
+
+    <div class="card p-3 mb-2">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <div class="btn-group">
+                <button id="btnViewOutline" class="btn btn-sm btn-outline-secondary text-white active" onclick="setViewMode('outline')">Outline View</button>
+                <button id="btnViewContent" class="btn btn-sm btn-outline-secondary text-white" onclick="setViewMode('content')">Content View</button>
+                <button id="btnViewVideo" class="btn btn-sm btn-outline-info text-white" onclick="setViewMode('video')">Video Production View</button>
+            </div>
+            <button id="btnDocx" class="btn btn-sm btn-secondary" onclick="exportDocx()">Save DOCX</button>
+        </div>
+        
+        <div id="statusBar" class="status-bar mb-2">Ready.</div>
+        <div id="mediaDownloadContainer" class="mb-2"></div>
+        
+        <div id="standardTextContainer">
+            <textarea id="mainDisplay" class="form-control main-display"></textarea>
+        </div>
+
+        <div id="videoStudioContainer" class="d-none">
+            <div class="d-flex justify-content-between my-2">
+                <h5>Paragraph Scene Selector</h5>
+                <button id="btnRenderVideo" class="btn btn-success fw-bold" onclick="compileFinalVideo()">Merge Audio & Video to MP4</button>
+            </div>
+            <div id="storyboardTrack"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+    let currentProjectId = null;
+    let currentViewMode = 'outline';
+    let isProcessing = false;
+    let localParagraphs = [];
+
+    function loadProject() {
+        const selector = document.getElementById('projectSelector');
+        currentProjectId = selector.value;
+        if(!currentProjectId) {
+            document.getElementById('mainDisplay').value = "";
+            return;
+        }
+        
+        fetch(`/api/get_project?id=${currentProjectId}&view_mode=${currentViewMode}`)
+            .then(res => res.json())
+            .then(data => {
+                document.getElementById('topicInput').value = data.topic || "";
+                document.getElementById('mainDisplay').value = data.content || "";
+                
+                if(currentViewMode === 'video') {
+                    buildStoryboardTrack(data.content);
+                }
+            }).catch(err => {
+                document.getElementById('statusBar').innerText = "Connection error.";
+            });
+    }
+
+    function clearForNew() {
+        currentProjectId = null;
+        document.getElementById('projectSelector').value = "";
+        document.getElementById('topicInput').value = "";
+        document.getElementById('mainDisplay').value = "";
+        document.getElementById('statusBar').innerText = "Ready for new project.";
+        document.getElementById('mediaDownloadContainer').innerHTML = "";
+        document.getElementById('storyboardTrack').innerHTML = "";
+    }
+
+    function setViewMode(mode) {
+        currentViewMode = mode;
+        document.getElementById('btnViewOutline').classList.toggle('active', mode === 'outline');
+        document.getElementById('btnViewContent').classList.toggle('active', mode === 'content');
+        document.getElementById('btnViewVideo').classList.toggle('active', mode === 'video');
+        
+        if (mode === 'video') {
+            document.getElementById('standardTextContainer').classList.add('d-none');
+            document.getElementById('videoStudioContainer').classList.remove('d-none');
+            currentViewMode = 'content';
+            
+            const selector = document.getElementById('projectSelector');
+            currentProjectId = selector.value;
+            if(!currentProjectId) {
+                buildStoryboardTrack("");
+                currentViewMode = 'video';
+                return;
+            }
+            
+            fetch(`/api/get_project?id=${currentProjectId}&view_mode=content`)
+                .then(res => res.json())
+                .then(data => {
+                    currentViewMode = 'video';
+                    buildStoryboardTrack(data.content);
+                });
+        } else {
+            document.getElementById('standardTextContainer').classList.remove('d-none');
+            document.getElementById('videoStudioContainer').classList.add('d-none');
+            loadProject();
+        }
+    }
+
+    function buildStoryboardTrack(rawText) {
+        const track = document.getElementById('storyboardTrack');
+        track.innerHTML = "";
+        
+        // FIXED: Added defensive fallback checking to ensure it doesn't run split on null or undefined values
+        if(!rawText || typeof rawText !== 'string' || rawText.trim().length === 0) {
+            track.innerHTML = "<div class='text-muted p-3 text-center'>Write a chapter under Content View to generate text segments.</div>";
+            return;
+        }
+
+        localParagraphs = rawText.split('\n\n')
+            .map(p => p.trim())
+            .filter(p => p.length > 10 && !p.startsWith('---'));
+
+        if(localParagraphs.length === 0) {
+            track.innerHTML = "<div class='text-muted p-3 text-center'>Write a chapter under Content View to generate text segments.</div>";
+            return;
+        }
+
+        localParagraphs.forEach((para, index) => {
+            const block = document.createElement('div');
+            block.className = "paragraph-block";
+            block.innerHTML = `
+                <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
+                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(${index}, this)">Suggest Relevant Videos</button>
+                <div id="suggestions_${index}" class="row g-2 my-1"></div>
+            `;
+            track.appendChild(block);
+        });
+    }
+
+    function fetchVideoSuggestions(index, buttonEl) {
+        buttonEl.disabled = true;
+        buttonEl.innerText = "Searching Pexels...";
+        const paraText = localParagraphs[index];
+        const container = document.getElementById(`suggestions_${index}`);
+        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
+
+        fetch('/api/suggest_videos', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ text: paraText })
+        })
+        .then(res => res.json())
+        .then(data => {
+            if(data.error) {
+                container.innerHTML = `<div class='text-danger small px-2'>${data.error}</div>`;
+                buttonEl.innerText = "Search Error";
+                buttonEl.disabled = false;
+                return;
+            }
+            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
+            container.innerHTML = "";
+            if(!data.videos || data.videos.length === 0) {
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
+                buttonEl.disabled = false;
+                return;
+            }
+            data.videos.forEach(vid => {
+                const col = document.createElement('div');
+                col.className = "col-3";
+                col.innerHTML = `
+                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" onclick="selectVideoClip(${index}, this)">
+                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
+                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
+                    </div>
+                `;
+                container.appendChild(col);
+            });
+            buttonEl.disabled = false;
+        }).catch(err => {
+            buttonEl.innerText = "Server Unreachable";
+            buttonEl.disabled = false;
+        });
+    }
+
+    function selectVideoClip(sceneIndex, element) {
+        const parent = document.getElementById(`suggestions_${sceneIndex}`);
+        parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
+        element.classList.add('selected');
+        element.setAttribute('data-selected-scene', 'true');
+    }
+
+    function compileFinalVideo() {
+        if(!currentProjectId) return alert("Select a project first!");
+        
+        const storyboardArray = [];
+        const blocks = document.querySelectorAll('.paragraph-block');
+        
+        for(let i=0; i<blocks.length; i++) {
+            const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
+            if(!selectedClip) {
+                alert(`Please select a video preview clip for Scene ${i+1} before merging.`);
+                return;
+            }
+            storyboardArray.push({
+                text: localParagraphs[i],
+                video_url: selectedClip.getAttribute('data-url')
+            });
+        }
+
+        const voice = document.getElementById('voiceSelector').value;
+        
+        fetch('/api/merge_video', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ storyboard: storyboardArray, voice: voice, project_id: currentProjectId })
+        }).then(() => pollStatus());
+    }
+
+    function buildOutline() {
+        const topic = document.getElementById('topicInput').value;
+        const tone = document.getElementById('toneSpinner').value;
+        if(!topic.trim()) return alert("Enter a theme or project title first.");
+        fetch('/api/build_outline', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ topic, tone })
+        }).then(() => pollStatus());
+    }
+
+    function writeChapter() {
+        if(!currentProjectId) return alert("Select or generate a project first!");
+        const tone = document.getElementById('toneSpinner').value;
+        fetch('/api/write_chapter', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ project_id: currentProjectId, tone })
+        }).then(() => pollStatus());
+    }
+
+    function exportAudio() {
+        if(!currentProjectId) return alert("No active project loaded!");
+        const text = document.getElementById('mainDisplay').value;
+        const voice = document.getElementById('voiceSelector').value;
+        if(!text.trim()) return alert("Workspace display is empty.");
+        fetch('/api/export_audio', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ text, voice, project_id: currentProjectId, view_mode: currentViewMode })
+        }).then(() => pollStatus());
+    }
+
+    function exportDocx() {
+        if(!currentProjectId) return alert("No project loaded!");
+        window.location.href = `/download/docx/${currentProjectId}`;
+    }
+
+    function pollStatus() {
+        fetch('/api/status')
+            .then(res => res.json())
+            .then(state => {
+                isProcessing = state.is_processing;
+                document.getElementById('statusBar').innerText = state.status_text;
+                
+                document.getElementById('btnOutline').disabled = isProcessing;
+                document.getElementById('btnChapter').disabled = isProcessing;
+                document.getElementById('btnTts').disabled = isProcessing;
+                document.getElementById('btnRenderVideo').disabled = isProcessing;
+                
+                if (state.current_project_id && currentProjectId !== state.current_project_id) {
+                    currentProjectId = state.current_project_id;
+                    refreshProjectDropdown();
+                }
+                
+                let downloadHtml = "";
+                if (state.last_generated_audio) {
+                    downloadHtml += `<a href="/${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download MP3</a>`;
+                }
+                if (state.last_generated_video) {
+                    downloadHtml += `<a href="/${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
+                }
+                document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
+
+                if (isProcessing) {
+                    setTimeout(pollStatus, 1500);
+                } else {
+                    if(currentProjectId && currentViewMode !== 'video') loadProject();
+                }
+            });
+    }
+
+    function refreshProjectDropdown() {
+        fetch('/')
+            .then(res => res.text())
+            .then(html => {
+                const parser = new DOMParser();
+                const doc = parser.parseFromString(html, 'text/html');
+                const newSelect = doc.getElementById('projectSelector');
+                document.getElementById('projectSelector').innerHTML = newSelect.innerHTML;
+                document.getElementById('projectSelector').value = currentProjectId;
+            });
+    }
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    # FIXED: Added dynamic environment variable lookup and explicit '0.0.0.0' host interface binding for Render compatibility
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
