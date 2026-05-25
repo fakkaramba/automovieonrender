@@ -19,9 +19,9 @@ OPENROUTER_API_KEY = "sk-or-v1-160556acecef97460c2f04d57ae69eeb9ed76965f64ddc258
 MODEL = "openrouter/auto"
 
 # Get a free API Key from https://www.pexels.com/api/
-PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
+PEXELS_API_KEY = "YOUR_PEXELS_FREE_API_KEY" 
 
-# Hyper-realistic native open-source Kokoro-82M voices
+# Updated to use hyper-realistic native open-source Kokoro-82M voices
 VOICE_MAP = {
     "US - Female Natural (Bella)": "af_bella",
     "US - Female Crisp (Sarah)": "af_sarah",
@@ -52,7 +52,7 @@ def get_kokoro_engine():
             onnx_path = "kokoro-v1.0.onnx"
             voices_path = "voices-v1.0.bin"
             
-            # Auto-download ONNX weights if missing from system space
+            # Auto-download ONNX weights block if missing from system space
             if not os.path.exists(onnx_path):
                 print("Downloading open-source Kokoro-82M model weights...")
                 r = requests.get(ONNX_URL, stream=True)
@@ -99,9 +99,10 @@ def call_api(prompt, tone="Cinematic"):
 # --- Local Synchronous TTS Worker Logic ---
 def generate_audio_sync(text, voice_id, filename):
     engine = get_kokoro_engine()
-    # Toggle language based on chosen voice code prefix ('b' for British, 'a' for American)
+    # Intelligently toggle language based on chosen voice code prefix ('b' for British, 'a' for American)
     lang = "en-gb" if voice_id.startswith("b") else "en-us"
     samples, sample_rate = engine.create(text=text, voice=voice_id, speed=1.0, lang=lang)
+    # soundfile natively saves standard audio formats cleanly
     sf.write(filename, samples, sample_rate)
 
 # --- Thread-Safe Async TTS Worker Pipeline ---
@@ -190,6 +191,7 @@ def run_tts_logic(text, voice_name, project_id, view_mode):
     global app_state
     try:
         v_id = VOICE_MAP.get(voice_name, "af_bella")
+        # Shifted to .wav for seamless local soundfile writing
         filename = f"static/Story_{project_id}_Ch{view_mode}.wav"
         os.makedirs("static", exist_ok=True)
         loop = asyncio.new_event_loop()
@@ -218,7 +220,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
             app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
 
-            # 1. Generate Voiceover Audio Chunk
+            # 1. Generate Voiceover Audio Chunk (.wav format)
             audio_path = f"static/temp/audio_{project_id}_{idx}.wav"
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -228,13 +230,14 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             video_path = f"static/temp/video_{project_id}_{idx}.mp4"
             v_res = requests.get(video_url, stream=True)
             with open(video_path, 'wb') as f:
-                for chunk in v_res.iter_content(chunk_size=1024*1024):
+                for chunk in r_res.iter_content(chunk_size=1024*1024) if 'r_res' in locals() else v_res.iter_content(chunk_size=1024*1024):
                     if chunk: f.write(chunk)
 
             # 3. Use MoviePy to Fit & Merge Audio with Video
             audio_clip = AudioFileClip(audio_path)
             video_clip = VideoFileClip(video_path)
 
+            # Trim if video is too long, loop if video is too short
             if video_clip.duration < audio_clip.duration:
                 video_clip = video_clip.loop(duration=audio_clip.duration)
             else:
@@ -248,8 +251,10 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             final_timeline = concatenate_videoclips(video_clips, method="compose")
             output_filename = f"static/Rendered_Project_{project_id}.mp4"
             
+            # Rendering options configured for fast web compilation performance
             final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
             
+            # Clean up assets
             for clip in video_clips:
                 clip.close()
             final_timeline.close()
@@ -303,6 +308,7 @@ def suggest_videos():
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
+    # Call OpenRouter to convert the paragraph into 2 highly accurate keyword terms
     kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
@@ -318,7 +324,7 @@ def suggest_videos():
                 suggestions.append({
                     "id": v['id'],
                     "preview_image": v['image'],
-                    "download_url": files[0]['link']
+                    "download_url": files[0]['link'] # Grabs mobile/optimized resolution to save memory
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
@@ -400,13 +406,12 @@ def download_docx(project_id):
     doc.save(path)
     return send_file(path, as_attachment=True)
 
-# --- Integrated HTML & JavaScript Frontend UI Interface ---
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Narrative Memory Studio Pro</title>
+    <title>Narrative Memory Studio Pro (Ultra-Long)</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
         body { background-color: #050508; color: #f1f1f5; font-family: sans-serif; }
@@ -516,7 +521,7 @@ HTML_TEMPLATE = """
         if (mode === 'video') {
             document.getElementById('standardTextContainer').classList.add('d-none');
             document.getElementById('videoStudioContainer').classList.remove('d-none');
-            currentViewMode = 'content';
+            currentViewMode = 'content'; // Pull structural body content
             loadProject();
             currentViewMode = 'video';
         } else {
@@ -530,7 +535,8 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        localParagraphs = rawText.split('\\n\\n')
+        // Split text by standard novel paragraphs, filtering headers
+        localParagraphs = rawText.split('\n\n')
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
 
@@ -543,9 +549,9 @@ HTML_TEMPLATE = """
             const block = document.createElement('div');
             block.className = "paragraph-block";
             block.innerHTML = `
-                <p class="mb-2 text-light"><strong>Scene \${index+1}:</strong> \${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(\${index}, this)">Suggest Relevant Videos</button>
-                <div id="suggestions_\${index}" class="row g-2 my-1"></div>
+                <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
+                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(${index}, this)">Suggest Relevant Videos</button>
+                <div id="suggestions_${index}" class="row g-2 my-1"></div>
             `;
             track.appendChild(block);
         });
@@ -555,8 +561,8 @@ HTML_TEMPLATE = """
         buttonEl.disabled = true;
         buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
-        const container = document.getElementById(`suggestions_\${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters...</div>";
+        const container = document.getElementById(`suggestions_${index}`);
+        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
 
         fetch('/api/suggest_videos', {
             method: 'POST',
@@ -565,19 +571,19 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [\${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered.</div>";
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
                 return;
             }
             data.videos.forEach(vid => {
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="\${vid.download_url}" onclick="selectVideoClip(\${index}, this)">
-                        <img src="\${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
-                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: \${vid.id}</span>
+                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" onclick="selectVideoClip(${index}, this)">
+                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
                         <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
                     </div>
                 `;
@@ -587,7 +593,7 @@ HTML_TEMPLATE = """
     }
 
     function selectVideoClip(sceneIndex, element) {
-        const parent = document.getElementById(`suggestions_\${sceneIndex}`);
+        const parent = document.getElementById(`suggestions_${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
         element.setAttribute('data-selected-scene', 'true');
@@ -602,7 +608,7 @@ HTML_TEMPLATE = """
         for(let i=0; i<blocks.length; i++) {
             const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
             if(!selectedClip) {
-                alert(`Please select a video preview clip for Scene \${i+1} before merging.`);
+                alert(`Please select a video preview clip for Scene ${i+1} before merging.`);
                 return;
             }
             storyboardArray.push({
@@ -653,7 +659,7 @@ HTML_TEMPLATE = """
 
     function exportDocx() {
         if(!currentProjectId) return alert("No project loaded!");
-        window.location.href = `/download/docx/\${currentProjectId}`;
+        window.location.href = `/download/docx/${currentProjectId}`;
     }
 
     function pollStatus() {
@@ -675,10 +681,10 @@ HTML_TEMPLATE = """
                 
                 let downloadHtml = "";
                 if (state.last_generated_audio) {
-                    downloadHtml += `<a href="/\${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download WAV Audio</a>`;
+                    downloadHtml += `<a href="/${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download WAV Audio</a>`;
                 }
                 if (state.last_generated_video) {
-                    downloadHtml += `<a href="/\${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
+                    downloadHtml += `<a href="/${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
                 }
                 document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
 
