@@ -433,8 +433,8 @@ HTML_TEMPLATE = """
     
     <div class="card p-3 mb-3">
         <div class="row g-2">
-            <div class="col-md-9"><select id="projectSelector" class="form-select" onchange="loadProject()"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1][:40] }}</option>{% endfor %}</select></div>
-            <div class="col-md-3"><button class="btn btn-primary w-100" style="background-color: #336699;" onclick="clearForNew()">New</button></div>
+            <div class="col-md-9"><select id="projectSelector" class="form-select"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1][:40] }}</option>{% endfor %}</select></div>
+            <div class="col-md-3"><button class="btn btn-primary w-100" style="background-color: #336699;" id="btnNew">New</button></div>
         </div>
     </div>
 
@@ -444,23 +444,23 @@ HTML_TEMPLATE = """
             <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option></select></div>
         </div>
         <div class="row g-2 mb-2">
-            <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;" onclick="buildOutline()">1. Build 8-Beat Outline</button></div>
-            <div class="col-md-6"><button id="btnChapter" class="btn w-100 text-white" style="background-color: #1a9966;" onclick="writeChapter()">2. Write Massive Chapter</button></div>
+            <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;">1. Build 8-Beat Outline</button></div>
+            <div class="col-md-6"><button id="btnChapter" class="btn w-100 text-white" style="background-color: #1a9966;">2. Write Massive Chapter</button></div>
         </div>
         <div class="row g-2">
             <div class="col-md-6"><select id="voiceSelector" class="form-select">{% for name in voice_map.keys() %}<option value="{{ name }}">{{ name }}</option>{% endfor %}</select></div>
-            <div class="col-md-6"><button id="btnTts" class="btn w-100 text-white fw-bold" style="background-color: #ff8000;" onclick="exportAudio()">EXPORT AUDIO</button></div>
+            <div class="col-md-6"><button id="btnTts" class="btn w-100 text-white fw-bold" style="background-color: #ff8000;">EXPORT AUDIO</button></div>
         </div>
     </div>
 
     <div class="card p-3 mb-2">
         <div class="d-flex justify-content-between align-items-center mb-2">
             <div class="btn-group">
-                <button id="btnViewOutline" class="btn btn-sm btn-outline-secondary text-white active" onclick="setViewMode('outline')">Outline View</button>
-                <button id="btnViewContent" class="btn btn-sm btn-outline-secondary text-white" onclick="setViewMode('content')">Content View</button>
-                <button id="btnViewVideo" class="btn btn-sm btn-outline-info text-white" onclick="setViewMode('video')">Video Production View</button>
+                <button id="btnViewOutline" class="btn btn-sm btn-outline-secondary text-white active">Outline View</button>
+                <button id="btnViewContent" class="btn btn-sm btn-outline-secondary text-white">Content View</button>
+                <button id="btnViewVideo" class="btn btn-sm btn-outline-info text-white">Video Production View</button>
             </div>
-            <button id="btnDocx" class="btn btn-sm btn-secondary" onclick="exportDocx()">Save DOCX</button>
+            <button id="btnDocx" class="btn btn-sm btn-secondary">Save DOCX</button>
         </div>
         
         <div id="statusBar" class="status-bar mb-2">Ready.</div>
@@ -473,7 +473,7 @@ HTML_TEMPLATE = """
         <div id="videoStudioContainer" class="d-none">
             <div class="d-flex justify-content-between my-2">
                 <h5>Paragraph Scene Selector</h5>
-                <button id="btnRenderVideo" class="btn btn-success fw-bold" onclick="compileFinalVideo()">Merge Audio & Video to MP4</button>
+                <button id="btnRenderVideo" class="btn btn-success fw-bold">Merge Audio & Video to MP4</button>
             </div>
             <div id="storyboardTrack"></div>
         </div>
@@ -485,6 +485,25 @@ HTML_TEMPLATE = """
     let currentViewMode = 'outline';
     let isProcessing = false;
     let localParagraphs = [];
+
+    // ===== EVENT DELEGATION - All button events handled here =====
+    document.addEventListener('DOMContentLoaded', () => {
+        // View mode buttons
+        document.getElementById('btnViewOutline').addEventListener('click', () => setViewMode('outline'));
+        document.getElementById('btnViewContent').addEventListener('click', () => setViewMode('content'));
+        document.getElementById('btnViewVideo').addEventListener('click', () => setViewMode('video'));
+
+        // Action buttons
+        document.getElementById('btnNew').addEventListener('click', clearForNew);
+        document.getElementById('btnOutline').addEventListener('click', buildOutline);
+        document.getElementById('btnChapter').addEventListener('click', writeChapter);
+        document.getElementById('btnTts').addEventListener('click', exportAudio);
+        document.getElementById('btnDocx').addEventListener('click', exportDocx);
+        document.getElementById('btnRenderVideo').addEventListener('click', compileFinalVideo);
+
+        // Project selector
+        document.getElementById('projectSelector').addEventListener('change', loadProject);
+    });
 
     function loadProject() {
         const selector = document.getElementById('projectSelector');
@@ -549,10 +568,22 @@ HTML_TEMPLATE = """
             block.className = "paragraph-block";
             block.innerHTML = `
                 <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(${index}, this)">Suggest Relevant Videos</button>
+                <button class="btn btn-sm btn-outline-warning mb-2 fetch-video-btn" data-scene-index="${index}">Suggest Relevant Videos</button>
                 <div id="suggestions_${index}" class="row g-2 my-1"></div>
             `;
             track.appendChild(block);
+        });
+
+        // Event delegation for dynamically created buttons
+        document.addEventListener('click', (e) => {
+            if (e.target.classList.contains('fetch-video-btn')) {
+                const index = parseInt(e.target.dataset.sceneIndex);
+                fetchVideoSuggestions(index, e.target);
+            }
+            if (e.target.classList.contains('video-preview-card')) {
+                const sceneIndex = parseInt(e.target.closest('div[id^="suggestions_"]').id.split('_')[1]);
+                selectVideoClip(sceneIndex, e.target);
+            }
         });
     }
 
@@ -580,7 +611,7 @@ HTML_TEMPLATE = """
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" onclick="selectVideoClip(${index}, this)">
+                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
                         <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
                         <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
@@ -712,6 +743,5 @@ HTML_TEMPLATE = """
 """
 
 if __name__ == "__main__":
-    # Dynamically bind to assigned port and run with production settings to prevent loky/multiprocessing warning loops
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False)
