@@ -496,9 +496,13 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        localParagraphs = rawText.split('\\n\\n')
+        // 1. Clean out the structural chapter markdown lines globally so they don't break text blocks
+        let cleanText = rawText.replace(/^---.*---$/gm, "");
+
+        // 2. Use double backslashes so Python passes literal '\n' text to the web browser
+        localParagraphs = cleanText.split('\\n')
             .map(p => p.trim())
-            .filter(p => p.length > 10 && !p.startsWith('---'));
+            .filter(p => p.length > 10);
 
         if(localParagraphs.length === 0) {
             track.innerHTML = "<div class='text-muted p-3 text-center'>Write a chapter under Content View to generate text segments.</div>";
@@ -516,7 +520,6 @@ HTML_TEMPLATE = """
             track.appendChild(block);
         });
     }
-
     function fetchVideoSuggestions(index, buttonEl) {
         buttonEl.disabled = true;
         buttonEl.innerText = "Searching Pexels...";
