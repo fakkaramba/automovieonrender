@@ -5,6 +5,7 @@ import requests
 import asyncio
 import edge_tts
 import re
+import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
@@ -164,70 +165,109 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     global app_state
     video_clips = []
     final_timeline = None
+    temp_dir = f"static/temp/project_{project_id}"
+    
     try:
-        os.makedirs("static/temp", exist_ok=True)
+        os.makedirs(temp_dir, exist_ok=True)
         v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
+        valid_scenes = 0
 
         for idx, item in enumerate(storyboard_data):
-            paragraph_text = item.get('text', '').strip()
-            video_url = item.get('video_url')
+            try:
+                paragraph_text = item.get('text', '').strip()
+                video_url = item.get('video_url')
 
-            if not paragraph_text or not video_url:
+                if not paragraph_text or not video_url:
+                    app_state["status_text"] = f"Skipping scene {idx + 1} - missing data"
+                    continue
+
+                app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
+
+                # 1. Generate Voiceover Audio Chunk
+                audio_path = f"{temp_dir}/audio_{idx}.mp3"
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
+
+                # 2. Download Selected Video Asset
+                video_path = f"{temp_dir}/video_{idx}.mp4"
+                try:
+                    v_res = requests.get(video_url, stream=True, timeout=30)
+                    v_res.raise_for_status()
+                    with open(video_path, 'wb') as f:
+                        for chunk in v_res.iter_content(chunk_size=1024*1024):
+                            if chunk: 
+                                f.write(chunk)
+                except requests.RequestException as e:
+                    app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
+                    continue
+
+                # 3. Use MoviePy to Fit & Merge Audio with Video
+                try:
+                    audio_clip = AudioFileClip(audio_path)
+                    video_clip = VideoFileClip(video_path)
+
+                    # Ensure video duration matches audio
+                    if video_clip.duration < audio_clip.duration:
+                        video_clip = video_clip.speedx(audio_clip.duration / video_clip.duration)
+                    else:
+                        video_clip = video_clip.subclip(0, min(audio_clip.duration, video_clip.duration))
+
+                    video_clip = video_clip.set_audio(audio_clip)
+                    video_clips.append(video_clip)
+                    valid_scenes += 1
+                except Exception as e:
+                    app_state["status_text"] = f"Error processing scene {idx + 1}: {str(e)}"
+                    continue
+                    
+            except Exception as e:
+                app_state["status_text"] = f"Scene {idx + 1} processing error: {str(e)}"
                 continue
 
-            app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
-
-            # 1. Generate Voiceover Audio Chunk
-            audio_path = f"static/temp/audio_{project_id}_{idx}.mp3"
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
-
-            # 2. Download Selected Video Asset
-            video_path = f"static/temp/video_{project_id}_{idx}.mp4"
-            v_res = requests.get(video_url, stream=True)
-            with open(video_path, 'wb') as f:
-                for chunk in v_res.iter_content(chunk_size=1024*1024):
-                    if chunk: f.write(chunk)
-
-            # 3. Use MoviePy to Fit & Merge Audio with Video
-            audio_clip = AudioFileClip(audio_path)
-            video_clip = VideoFileClip(video_path)
-
-            if video_clip.duration < audio_clip.duration:
-                video_clip = video_clip.loop(duration=audio_clip.duration)
-            else:
-                video_clip = video_clip.subclip(0, audio_clip.duration)
-
-            video_clip = video_clip.set_audio(audio_clip)
-            video_clips.append(video_clip)
-
-        if video_clips:
-            app_state["status_text"] = "Compiling timeline and rendering structural MP4 file..."
-            final_timeline = concatenate_videoclips(video_clips, method="compose")
-            output_filename = f"static/Rendered_Project_{project_id}.mp4"
-            
-            final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
-            
-            app_state["status_text"] = f"Video Production Complete: {output_filename}"
-            app_state["last_generated_video"] = output_filename
+        if video_clips and valid_scenes > 0:
+            try:
+                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final video..."
+                final_timeline = concatenate_videoclips(video_clips, method="compose")
+                output_filename = f"static/Rendered_Project_{project_id}.mp4"
+                
+                app_state["status_text"] = "Rendering MP4 file (this may take a few minutes)..."
+                final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
+                
+                app_state["status_text"] = f"Video Production Complete: {output_filename}"
+                app_state["last_generated_video"] = output_filename
+            except Exception as e:
+                app_state["status_text"] = f"Video rendering failed: {str(e)}"
         else:
-            app_state["status_text"] = "Pipeline Error: No valid scenes provided."
+            app_state["status_text"] = f"Pipeline Error: Only {valid_scenes} valid scene(s) processed."
 
     except Exception as e:
-        app_state["status_text"] = f"Render Pipeline Failure: {e}"
+        app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
-        # Strict explicit structural resource cleanup sequence to avoid semaphore leakage
-        if final_timeline:
-            try: final_timeline.close()
-            except: pass
-        for clip in video_clips:
-            try:
-                if clip.audio:
-                    clip.audio.close()
-                clip.close()
-            except:
-                pass
+        # Strict explicit structural resource cleanup sequence
+        try:
+            if final_timeline:
+                try: 
+                    final_timeline.close()
+                except: 
+                    pass
+            
+            for clip in video_clips:
+                try:
+                    if clip.audio:
+                        clip.audio.close()
+                    clip.close()
+                except:
+                    pass
+            
+            # Clean up temporary files
+            if os.path.exists(temp_dir):
+                try:
+                    shutil.rmtree(temp_dir)
+                except:
+                    pass
+        except:
+            pass
+            
         app_state["is_processing"] = False
 
 # --- Web Endpoints ---
@@ -269,7 +309,7 @@ def suggest_videos():
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
+    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
     headers = {"Authorization": PEXELS_API_KEY}
@@ -393,7 +433,7 @@ HTML_TEMPLATE = """
     
     <div class="card p-3 mb-3">
         <div class="row g-2">
-            <div class="col-md-9"><select id="projectSelector" class="form-select" onchange="loadProject()"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1] }}</option>{% endfor %}</select></div>
+            <div class="col-md-9"><select id="projectSelector" class="form-select" onchange="loadProject()"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1][:40] }}</option>{% endfor %}</select></div>
             <div class="col-md-3"><button class="btn btn-primary w-100" style="background-color: #336699;" onclick="clearForNew()">New</button></div>
         </div>
     </div>
@@ -401,7 +441,7 @@ HTML_TEMPLATE = """
     <div class="card p-3 mb-3">
         <div class="row g-2 mb-2">
             <div class="col-md-8"><input type="text" id="topicInput" class="form-control" placeholder="Main Theme or Book Title..."></div>
-            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option><option value="Suspenseful">Suspenseful</option><option value="Inspirational">Inspirational</option></select></div>
+            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option></select></div>
         </div>
         <div class="row g-2 mb-2">
             <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;" onclick="buildOutline()">1. Build 8-Beat Outline</button></div>
@@ -446,7 +486,6 @@ HTML_TEMPLATE = """
     let isProcessing = false;
     let localParagraphs = [];
 
-    // All JavaScript UI functions remain unchanged to preserve your frontend operations
     function loadProject() {
         const selector = document.getElementById('projectSelector');
         currentProjectId = selector.value;
@@ -509,9 +548,9 @@ HTML_TEMPLATE = """
             const block = document.createElement('div');
             block.className = "paragraph-block";
             block.innerHTML = `
-                <p class="mb-2 text-light"><strong>Scene \${index+1}:</strong> \${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(\${index}, this)">Suggest Relevant Videos</button>
-                <div id="suggestions_\${index}" class="row g-2 my-1"></div>
+                <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
+                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(${index}, this)">Suggest Relevant Videos</button>
+                <div id="suggestions_${index}" class="row g-2 my-1"></div>
             `;
             track.appendChild(block);
         });
@@ -521,7 +560,7 @@ HTML_TEMPLATE = """
         buttonEl.disabled = true;
         buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
-        const container = document.getElementById(`suggestions_\${index}`);
+        const container = document.getElementById(`suggestions_${index}`);
         container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
 
         fetch('/api/suggest_videos', {
@@ -531,7 +570,7 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [\${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
                 container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
@@ -541,9 +580,9 @@ HTML_TEMPLATE = """
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="\${vid.download_url}" onclick="selectVideoClip(\${index}, this)">
-                        <img src="\${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
-                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: \${vid.id}</span>
+                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" onclick="selectVideoClip(${index}, this)">
+                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
                         <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
                     </div>
                 `;
@@ -553,7 +592,7 @@ HTML_TEMPLATE = """
     }
 
     function selectVideoClip(sceneIndex, element) {
-        const parent = document.getElementById(`suggestions_\${sceneIndex}`);
+        const parent = document.getElementById(`suggestions_${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
         element.setAttribute('data-selected-scene', 'true');
@@ -568,7 +607,7 @@ HTML_TEMPLATE = """
         for(let i=0; i<blocks.length; i++) {
             const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
             if(!selectedClip) {
-                alert(`Please select a video preview clip for Scene \${i+1} before merging.`);
+                alert(`Please select a video preview clip for Scene ${i+1} before merging.`);
                 return;
             }
             storyboardArray.push({
@@ -619,7 +658,7 @@ HTML_TEMPLATE = """
 
     function exportDocx() {
         if(!currentProjectId) return alert("No project loaded!");
-        window.location.href = `/download/docx/\${currentProjectId}`;
+        window.location.href = `/download/docx/${currentProjectId}`;
     }
 
     function pollStatus() {
@@ -641,10 +680,10 @@ HTML_TEMPLATE = """
                 
                 let downloadHtml = "";
                 if (state.last_generated_audio) {
-                    downloadHtml += `<a href="/\${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download MP3</a>`;
+                    downloadHtml += `<a href="/${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download MP3</a>`;
                 }
                 if (state.last_generated_video) {
-                    downloadHtml += `<a href="/\${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
+                    downloadHtml += `<a href="/${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
                 }
                 document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
 
