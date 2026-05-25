@@ -190,12 +190,16 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
                 app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
 
-                # 1. Generate Voiceover Audio Chunk
+# 1. Generate Voiceover Audio Chunk
                 audio_path = f"{temp_dir}/audio_{idx}.mp3"
                 try:
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
                     loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
+                    
+                    # Add a small delay to avoid triggering server volume limits
+                    import time
+                    time.sleep(1.0)
                 except Exception as tts_err:
                     pipeline_errors.append(f"Scene {idx + 1} Speech Generation Failed: {str(tts_err)}")
                     continue
