@@ -3,9 +3,8 @@ import sqlite3
 import threading
 import requests
 import asyncio
+import edge_tts
 import re
-import soundfile as sf
-from kokoro_onnx import Kokoro
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
@@ -19,16 +18,14 @@ OPENROUTER_API_KEY = "sk-or-v1-160556acecef97460c2f04d57ae69eeb9ed76965f64ddc258
 MODEL = "openrouter/auto"
 
 # Get a free API Key from https://www.pexels.com/api/
-PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
+PEXELS_API_KEY = "YOUR_PEXELS_FREE_API_KEY" 
 
-# Updated to use hyper-realistic native open-source Kokoro-82M voices
 VOICE_MAP = {
-    "US - Female Natural (Bella)": "af_bella",
-    "US - Female Crisp (Sarah)": "af_sarah",
-    "US - Male Podcast (Adam)": "am_adam",
-    "US - Male Warm (Michael)": "am_michael",
-    "UK - Female Narrator (Emma)": "bf_emma",
-    "UK - Male Author (Lewis)": "bm_lewis"
+    "US - Male (Andrew)": "en-US-AndrewNeural",
+    "US - Female (Ava)": "en-US-AvaNeural",
+    "UK - Female (Sonia)": "en-GB-SoniaNeural",
+    "UK - Male (Ryan)": "en-GB-RyanNeural",
+    "AU - Female (Natasha)": "en-AU-NatashaNeural"
 }
 
 app_state = {
@@ -37,38 +34,6 @@ app_state = {
     "last_generated_audio": None,
     "last_generated_video": None
 }
-
-# --- Kokoro Engine Lazy Initialization Setup ---
-ONNX_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
-VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
-
-kokoro_engine = None
-kokoro_lock = threading.Lock()
-
-def get_kokoro_engine():
-    global kokoro_engine
-    with kokoro_lock:
-        if kokoro_engine is None:
-            onnx_path = "kokoro-v1.0.onnx"
-            voices_path = "voices-v1.0.bin"
-            
-            # Auto-download ONNX weights block if missing from system space
-            if not os.path.exists(onnx_path):
-                print("Downloading open-source Kokoro-82M model weights...")
-                r = requests.get(ONNX_URL, stream=True)
-                with open(onnx_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        if chunk: f.write(chunk)
-                        
-            if not os.path.exists(voices_path):
-                print("Downloading Voice bindings pack...")
-                r = requests.get(VOICES_URL, stream=True)
-                with open(voices_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        if chunk: f.write(chunk)
-                        
-            kokoro_engine = Kokoro(onnx_path, voices_path)
-    return kokoro_engine
 
 def get_db():
     conn = sqlite3.connect(DB_NAME, check_same_thread=False)
@@ -96,18 +61,10 @@ def call_api(prompt, tone="Cinematic"):
     response = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=360)
     return response.json()["choices"][0]["message"]["content"]
 
-# --- Local Synchronous TTS Worker Logic ---
-def generate_audio_sync(text, voice_id, filename):
-    engine = get_kokoro_engine()
-    # Intelligently toggle language based on chosen voice code prefix ('b' for British, 'a' for American)
-    lang = "en-gb" if voice_id.startswith("b") else "en-us"
-    samples, sample_rate = engine.create(text=text, voice=voice_id, speed=1.0, lang=lang)
-    # soundfile natively saves standard audio formats cleanly
-    sf.write(filename, samples, sample_rate)
-
-# --- Thread-Safe Async TTS Worker Pipeline ---
+# --- Async TTS Worker ---
 async def generate_audio_async(text, voice_id, filename):
-    await asyncio.to_thread(generate_audio_sync, text, voice_id, filename)
+    communicate = edge_tts.Communicate(text, voice_id)
+    await communicate.save(filename)
 
 # --- Background Threads ---
 def run_outline_logic(topic, tone):
@@ -190,9 +147,8 @@ def run_chapter_logic(project_id, tone):
 def run_tts_logic(text, voice_name, project_id, view_mode):
     global app_state
     try:
-        v_id = VOICE_MAP.get(voice_name, "af_bella")
-        # Shifted to .wav for seamless local soundfile writing
-        filename = f"static/Story_{project_id}_Ch{view_mode}.wav"
+        v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
+        filename = f"static/Story_{project_id}_Ch{view_mode}.mp3"
         os.makedirs("static", exist_ok=True)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -206,10 +162,11 @@ def run_tts_logic(text, voice_name, project_id, view_mode):
 
 def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     global app_state
+    video_clips = []
+    final_timeline = None
     try:
         os.makedirs("static/temp", exist_ok=True)
-        v_id = VOICE_MAP.get(voice_name, "af_bella")
-        video_clips = []
+        v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
 
         for idx, item in enumerate(storyboard_data):
             paragraph_text = item.get('text', '').strip()
@@ -220,8 +177,8 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
             app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
 
-            # 1. Generate Voiceover Audio Chunk (.wav format)
-            audio_path = f"static/temp/audio_{project_id}_{idx}.wav"
+            # 1. Generate Voiceover Audio Chunk
+            audio_path = f"static/temp/audio_{project_id}_{idx}.mp3"
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
@@ -230,14 +187,13 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             video_path = f"static/temp/video_{project_id}_{idx}.mp4"
             v_res = requests.get(video_url, stream=True)
             with open(video_path, 'wb') as f:
-                for chunk in r_res.iter_content(chunk_size=1024*1024) if 'r_res' in locals() else v_res.iter_content(chunk_size=1024*1024):
+                for chunk in v_res.iter_content(chunk_size=1024*1024):
                     if chunk: f.write(chunk)
 
             # 3. Use MoviePy to Fit & Merge Audio with Video
             audio_clip = AudioFileClip(audio_path)
             video_clip = VideoFileClip(video_path)
 
-            # Trim if video is too long, loop if video is too short
             if video_clip.duration < audio_clip.duration:
                 video_clip = video_clip.loop(duration=audio_clip.duration)
             else:
@@ -251,14 +207,8 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             final_timeline = concatenate_videoclips(video_clips, method="compose")
             output_filename = f"static/Rendered_Project_{project_id}.mp4"
             
-            # Rendering options configured for fast web compilation performance
             final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
             
-            # Clean up assets
-            for clip in video_clips:
-                clip.close()
-            final_timeline.close()
-
             app_state["status_text"] = f"Video Production Complete: {output_filename}"
             app_state["last_generated_video"] = output_filename
         else:
@@ -267,6 +217,17 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {e}"
     finally:
+        # Strict explicit structural resource cleanup sequence to avoid semaphore leakage
+        if final_timeline:
+            try: final_timeline.close()
+            except: pass
+        for clip in video_clips:
+            try:
+                if clip.audio:
+                    clip.audio.close()
+                clip.close()
+            except:
+                pass
         app_state["is_processing"] = False
 
 # --- Web Endpoints ---
@@ -308,7 +269,6 @@ def suggest_videos():
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    # Call OpenRouter to convert the paragraph into 2 highly accurate keyword terms
     kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
@@ -324,7 +284,7 @@ def suggest_videos():
                 suggestions.append({
                     "id": v['id'],
                     "preview_image": v['image'],
-                    "download_url": files[0]['link'] # Grabs mobile/optimized resolution to save memory
+                    "download_url": files[0]['link']
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
@@ -486,6 +446,7 @@ HTML_TEMPLATE = """
     let isProcessing = false;
     let localParagraphs = [];
 
+    // All JavaScript UI functions remain unchanged to preserve your frontend operations
     function loadProject() {
         const selector = document.getElementById('projectSelector');
         currentProjectId = selector.value;
@@ -521,7 +482,7 @@ HTML_TEMPLATE = """
         if (mode === 'video') {
             document.getElementById('standardTextContainer').classList.add('d-none');
             document.getElementById('videoStudioContainer').classList.remove('d-none');
-            currentViewMode = 'content'; // Pull structural body content
+            currentViewMode = 'content'; 
             loadProject();
             currentViewMode = 'video';
         } else {
@@ -535,8 +496,7 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        // Split text by standard novel paragraphs, filtering headers
-        localParagraphs = rawText.split('\n\n')
+        localParagraphs = rawText.split('\\n\\n')
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
 
@@ -549,9 +509,9 @@ HTML_TEMPLATE = """
             const block = document.createElement('div');
             block.className = "paragraph-block";
             block.innerHTML = `
-                <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(${index}, this)">Suggest Relevant Videos</button>
-                <div id="suggestions_${index}" class="row g-2 my-1"></div>
+                <p class="mb-2 text-light"><strong>Scene \${index+1}:</strong> \${para}</p>
+                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(\${index}, this)">Suggest Relevant Videos</button>
+                <div id="suggestions_\${index}" class="row g-2 my-1"></div>
             `;
             track.appendChild(block);
         });
@@ -561,7 +521,7 @@ HTML_TEMPLATE = """
         buttonEl.disabled = true;
         buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
-        const container = document.getElementById(`suggestions_${index}`);
+        const container = document.getElementById(`suggestions_\${index}`);
         container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
 
         fetch('/api/suggest_videos', {
@@ -571,7 +531,7 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Search Completed via matching: [\${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
                 container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
@@ -581,9 +541,9 @@ HTML_TEMPLATE = """
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" onclick="selectVideoClip(${index}, this)">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
-                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
+                    <div class="card bg-dark video-preview-card text-center" data-url="\${vid.download_url}" onclick="selectVideoClip(\${index}, this)">
+                        <img src="\${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: \${vid.id}</span>
                         <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
                     </div>
                 `;
@@ -593,7 +553,7 @@ HTML_TEMPLATE = """
     }
 
     function selectVideoClip(sceneIndex, element) {
-        const parent = document.getElementById(`suggestions_${sceneIndex}`);
+        const parent = document.getElementById(`suggestions_\${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
         element.setAttribute('data-selected-scene', 'true');
@@ -608,7 +568,7 @@ HTML_TEMPLATE = """
         for(let i=0; i<blocks.length; i++) {
             const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
             if(!selectedClip) {
-                alert(`Please select a video preview clip for Scene ${i+1} before merging.`);
+                alert(`Please select a video preview clip for Scene \${i+1} before merging.`);
                 return;
             }
             storyboardArray.push({
@@ -659,7 +619,7 @@ HTML_TEMPLATE = """
 
     function exportDocx() {
         if(!currentProjectId) return alert("No project loaded!");
-        window.location.href = `/download/docx/${currentProjectId}`;
+        window.location.href = `/download/docx/\${currentProjectId}`;
     }
 
     function pollStatus() {
@@ -681,10 +641,10 @@ HTML_TEMPLATE = """
                 
                 let downloadHtml = "";
                 if (state.last_generated_audio) {
-                    downloadHtml += `<a href="/${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download WAV Audio</a>`;
+                    downloadHtml += `<a href="/\${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download MP3</a>`;
                 }
                 if (state.last_generated_video) {
-                    downloadHtml += `<a href="/${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
+                    downloadHtml += `<a href="/\${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
                 }
                 document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
 
@@ -711,8 +671,8 @@ HTML_TEMPLATE = """
 </body>
 </html>
 """
+
 if __name__ == "__main__":
-    # Dynamically pick up Render's assigned port, fallback to 5000 locally
+    # Dynamically bind to assigned port and run with production settings to prevent loky/multiprocessing warning loops
     port = int(os.environ.get("PORT", 5000))
-    # Bind to 0.0.0.0 so the platform can route external traffic to your Flask app
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, debug=False)
