@@ -21,7 +21,7 @@ MODEL = "openrouter/auto"
 # Get a free API Key from https://www.pexels.com/api/
 PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
 
-# Updated to use hyper-realistic native open-source Kokoro-82M voices
+# Hyper-realistic native open-source Kokoro-82M voices
 VOICE_MAP = {
     "US - Female Natural (Bella)": "af_bella",
     "US - Female Crisp (Sarah)": "af_sarah",
@@ -52,7 +52,7 @@ def get_kokoro_engine():
             onnx_path = "kokoro-v1.0.onnx"
             voices_path = "voices-v1.0.bin"
             
-            # Auto-download ONNX weights block if missing from system space
+            # Auto-download ONNX weights if missing from system space
             if not os.path.exists(onnx_path):
                 print("Downloading open-source Kokoro-82M model weights...")
                 r = requests.get(ONNX_URL, stream=True)
@@ -99,10 +99,9 @@ def call_api(prompt, tone="Cinematic"):
 # --- Local Synchronous TTS Worker Logic ---
 def generate_audio_sync(text, voice_id, filename):
     engine = get_kokoro_engine()
-    # Intelligently toggle language based on chosen voice code prefix ('b' for British, 'a' for American)
+    # Toggle language based on chosen voice code prefix ('b' for British, 'a' for American)
     lang = "en-gb" if voice_id.startswith("b") else "en-us"
     samples, sample_rate = engine.create(text=text, voice=voice_id, speed=1.0, lang=lang)
-    # soundfile natively saves standard audio formats cleanly
     sf.write(filename, samples, sample_rate)
 
 # --- Thread-Safe Async TTS Worker Pipeline ---
@@ -191,7 +190,6 @@ def run_tts_logic(text, voice_name, project_id, view_mode):
     global app_state
     try:
         v_id = VOICE_MAP.get(voice_name, "af_bella")
-        # Shifted to .wav for seamless local soundfile writing
         filename = f"static/Story_{project_id}_Ch{view_mode}.wav"
         os.makedirs("static", exist_ok=True)
         loop = asyncio.new_event_loop()
@@ -220,7 +218,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
             app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
 
-            # 1. Generate Voiceover Audio Chunk (.wav format)
+            # 1. Generate Voiceover Audio Chunk
             audio_path = f"static/temp/audio_{project_id}_{idx}.wav"
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -230,14 +228,13 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             video_path = f"static/temp/video_{project_id}_{idx}.mp4"
             v_res = requests.get(video_url, stream=True)
             with open(video_path, 'wb') as f:
-                for chunk in r_res.iter_content(chunk_size=1024*1024) if 'r_res' in locals() else v_res.iter_content(chunk_size=1024*1024):
+                for chunk in v_res.iter_content(chunk_size=1024*1024):
                     if chunk: f.write(chunk)
 
             # 3. Use MoviePy to Fit & Merge Audio with Video
             audio_clip = AudioFileClip(audio_path)
             video_clip = VideoFileClip(video_path)
 
-            # Trim if video is too long, loop if video is too short
             if video_clip.duration < audio_clip.duration:
                 video_clip = video_clip.loop(duration=audio_clip.duration)
             else:
@@ -251,10 +248,8 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             final_timeline = concatenate_videoclips(video_clips, method="compose")
             output_filename = f"static/Rendered_Project_{project_id}.mp4"
             
-            # Rendering options configured for fast web compilation performance
             final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
             
-            # Clean up assets
             for clip in video_clips:
                 clip.close()
             final_timeline.close()
@@ -308,7 +303,6 @@ def suggest_videos():
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    # Call OpenRouter to convert the paragraph into 2 highly accurate keyword terms
     kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
@@ -324,7 +318,7 @@ def suggest_videos():
                 suggestions.append({
                     "id": v['id'],
                     "preview_image": v['image'],
-                    "download_url": files[0]['link'] # Grabs mobile/optimized resolution to save memory
+                    "download_url": files[0]['link']
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
@@ -406,12 +400,13 @@ def download_docx(project_id):
     doc.save(path)
     return send_file(path, as_attachment=True)
 
+# --- Integrated HTML & JavaScript Frontend UI Interface ---
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Narrative Memory Studio Pro (Ultra-Long)</title>
+    <title>Narrative Memory Studio Pro</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
         body { background-color: #050508; color: #f1f1f5; font-family: sans-serif; }
@@ -441,4 +436,275 @@ HTML_TEMPLATE = """
     <div class="card p-3 mb-3">
         <div class="row g-2 mb-2">
             <div class="col-md-8"><input type="text" id="topicInput" class="form-control" placeholder="Main Theme or Book Title..."></div>
-      
+            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option><option value="Suspenseful">Suspenseful</option><option value="Inspirational">Inspirational</option></select></div>
+        </div>
+        <div class="row g-2 mb-2">
+            <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;" onclick="buildOutline()">1. Build 8-Beat Outline</button></div>
+            <div class="col-md-6"><button id="btnChapter" class="btn w-100 text-white" style="background-color: #1a9966;" onclick="writeChapter()">2. Write Massive Chapter</button></div>
+        </div>
+        <div class="row g-2">
+            <div class="col-md-6"><select id="voiceSelector" class="form-select">{% for name in voice_map.keys() %}<option value="{{ name }}">{{ name }}</option>{% endfor %}</select></div>
+            <div class="col-md-6"><button id="btnTts" class="btn w-100 text-white fw-bold" style="background-color: #ff8000;" onclick="exportAudio()">EXPORT AUDIO</button></div>
+        </div>
+    </div>
+
+    <div class="card p-3 mb-2">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <div class="btn-group">
+                <button id="btnViewOutline" class="btn btn-sm btn-outline-secondary text-white active" onclick="setViewMode('outline')">Outline View</button>
+                <button id="btnViewContent" class="btn btn-sm btn-outline-secondary text-white" onclick="setViewMode('content')">Content View</button>
+                <button id="btnViewVideo" class="btn btn-sm btn-outline-info text-white" onclick="setViewMode('video')">Video Production View</button>
+            </div>
+            <button id="btnDocx" class="btn btn-sm btn-secondary" onclick="exportDocx()">Save DOCX</button>
+        </div>
+        
+        <div id="statusBar" class="status-bar mb-2">Ready.</div>
+        <div id="mediaDownloadContainer" class="mb-2"></div>
+        
+        <div id="standardTextContainer">
+            <textarea id="mainDisplay" class="form-control main-display"></textarea>
+        </div>
+
+        <div id="videoStudioContainer" class="d-none">
+            <div class="d-flex justify-content-between my-2">
+                <h5>Paragraph Scene Selector</h5>
+                <button id="btnRenderVideo" class="btn btn-success fw-bold" onclick="compileFinalVideo()">Merge Audio & Video to MP4</button>
+            </div>
+            <div id="storyboardTrack"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+    let currentProjectId = null;
+    let currentViewMode = 'outline';
+    let isProcessing = false;
+    let localParagraphs = [];
+
+    function loadProject() {
+        const selector = document.getElementById('projectSelector');
+        currentProjectId = selector.value;
+        if(!currentProjectId) return;
+        
+        fetch(`/api/get_project?id=${currentProjectId}&view_mode=${currentViewMode}`)
+            .then(res => res.json())
+            .then(data => {
+                document.getElementById('topicInput').value = data.topic;
+                document.getElementById('mainDisplay').value = data.content;
+                
+                if(currentViewMode === 'video') {
+                    buildStoryboardTrack(data.content);
+                }
+            });
+    }
+
+    function clearForNew() {
+        currentProjectId = null;
+        document.getElementById('projectSelector').value = "";
+        document.getElementById('topicInput').value = "";
+        document.getElementById('mainDisplay').value = "";
+        document.getElementById('statusBar').innerText = "Ready for new project.";
+        document.getElementById('mediaDownloadContainer').innerHTML = "";
+    }
+
+    function setViewMode(mode) {
+        currentViewMode = mode;
+        document.getElementById('btnViewOutline').classList.toggle('active', mode === 'outline');
+        document.getElementById('btnViewContent').classList.toggle('active', mode === 'content');
+        document.getElementById('btnViewVideo').classList.toggle('active', mode === 'video');
+        
+        if (mode === 'video') {
+            document.getElementById('standardTextContainer').classList.add('d-none');
+            document.getElementById('videoStudioContainer').classList.remove('d-none');
+            currentViewMode = 'content';
+            loadProject();
+            currentViewMode = 'video';
+        } else {
+            document.getElementById('standardTextContainer').classList.remove('d-none');
+            document.getElementById('videoStudioContainer').classList.add('d-none');
+            loadProject();
+        }
+    }
+
+    function buildStoryboardTrack(rawText) {
+        const track = document.getElementById('storyboardTrack');
+        track.innerHTML = "";
+        
+        localParagraphs = rawText.split('\\n\\n')
+            .map(p => p.trim())
+            .filter(p => p.length > 10 && !p.startsWith('---'));
+
+        if(localParagraphs.length === 0) {
+            track.innerHTML = "<div class='text-muted p-3 text-center'>Write a chapter under Content View to generate text segments.</div>";
+            return;
+        }
+
+        localParagraphs.forEach((para, index) => {
+            const block = document.createElement('div');
+            block.className = "paragraph-block";
+            block.innerHTML = `
+                <p class="mb-2 text-light"><strong>Scene \${index+1}:</strong> \${para}</p>
+                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(\${index}, this)">Suggest Relevant Videos</button>
+                <div id="suggestions_\${index}" class="row g-2 my-1"></div>
+            `;
+            track.appendChild(block);
+        });
+    }
+
+    function fetchVideoSuggestions(index, buttonEl) {
+        buttonEl.disabled = true;
+        buttonEl.innerText = "Searching Pexels...";
+        const paraText = localParagraphs[index];
+        const container = document.getElementById(`suggestions_\${index}`);
+        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters...</div>";
+
+        fetch('/api/suggest_videos', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ text: paraText })
+        })
+        .then(res => res.json())
+        .then(data => {
+            buttonEl.innerText = `Search Completed via matching: [\${data.keyword_used || 'General'}]`;
+            container.innerHTML = "";
+            if(!data.videos || data.videos.length === 0) {
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered.</div>";
+                return;
+            }
+            data.videos.forEach(vid => {
+                const col = document.createElement('div');
+                col.className = "col-3";
+                col.innerHTML = `
+                    <div class="card bg-dark video-preview-card text-center" data-url="\${vid.download_url}" onclick="selectVideoClip(\${index}, this)">
+                        <img src="\${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: \${vid.id}</span>
+                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
+                    </div>
+                `;
+                container.appendChild(col);
+            });
+        });
+    }
+
+    function selectVideoClip(sceneIndex, element) {
+        const parent = document.getElementById(`suggestions_\${sceneIndex}`);
+        parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
+        element.classList.add('selected');
+        element.setAttribute('data-selected-scene', 'true');
+    }
+
+    function compileFinalVideo() {
+        if(!currentProjectId) return alert("Select a project first!");
+        
+        const storyboardArray = [];
+        const blocks = document.querySelectorAll('.paragraph-block');
+        
+        for(let i=0; i<blocks.length; i++) {
+            const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
+            if(!selectedClip) {
+                alert(`Please select a video preview clip for Scene \${i+1} before merging.`);
+                return;
+            }
+            storyboardArray.push({
+                text: localParagraphs[i],
+                video_url: selectedClip.getAttribute('data-url')
+            });
+        }
+
+        const voice = document.getElementById('voiceSelector').value;
+        
+        fetch('/api/merge_video', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ storyboard: storyboardArray, voice: voice, project_id: currentProjectId })
+        }).then(() => pollStatus());
+    }
+
+    function buildOutline() {
+        const topic = document.getElementById('topicInput').value;
+        const tone = document.getElementById('toneSpinner').value;
+        fetch('/api/build_outline', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ topic, tone })
+        }).then(() => pollStatus());
+    }
+
+    function writeChapter() {
+        if(!currentProjectId) return alert("Select or generate a project first!");
+        const tone = document.getElementById('toneSpinner').value;
+        fetch('/api/write_chapter', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ project_id: currentProjectId, tone })
+        }).then(() => pollStatus());
+    }
+
+    function exportAudio() {
+        if(!currentProjectId) return alert("No active project loaded!");
+        const text = document.getElementById('mainDisplay').value;
+        const voice = document.getElementById('voiceSelector').value;
+        fetch('/api/export_audio', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ text, voice, project_id: currentProjectId, view_mode: currentViewMode })
+        }).then(() => pollStatus());
+    }
+
+    function exportDocx() {
+        if(!currentProjectId) return alert("No project loaded!");
+        window.location.href = `/download/docx/\${currentProjectId}`;
+    }
+
+    function pollStatus() {
+        fetch('/api/status')
+            .then(res => res.json())
+            .then(state => {
+                isProcessing = state.is_processing;
+                document.getElementById('statusBar').innerText = state.status_text;
+                
+                document.getElementById('btnOutline').disabled = isProcessing;
+                document.getElementById('btnChapter').disabled = isProcessing;
+                document.getElementById('btnTts').disabled = isProcessing;
+                document.getElementById('btnRenderVideo').disabled = isProcessing;
+                
+                if (state.current_project_id && currentProjectId !== state.current_project_id) {
+                    currentProjectId = state.current_project_id;
+                    refreshProjectDropdown();
+                }
+                
+                let downloadHtml = "";
+                if (state.last_generated_audio) {
+                    downloadHtml += `<a href="/\${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download WAV Audio</a>`;
+                }
+                if (state.last_generated_video) {
+                    downloadHtml += `<a href="/\${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
+                }
+                document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
+
+                if (isProcessing) {
+                    setTimeout(pollStatus, 1500);
+                } else {
+                    if(currentProjectId && currentViewMode !== 'video') loadProject();
+                }
+            });
+    }
+
+    function refreshProjectDropdown() {
+        fetch('/')
+            .then(res => res.text())
+            .then(html => {
+                const parser = new DOMParser();
+                const doc = parser.parseFromString(html, 'text/html');
+                const newSelect = doc.getElementById('projectSelector');
+                document.getElementById('projectSelector').innerHTML = newSelect.innerHTML;
+                document.getElementById('projectSelector').value = currentProjectId;
+            });
+    }
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)
