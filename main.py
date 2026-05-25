@@ -184,11 +184,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
                 # 1. Generate Voiceover Audio Chunk
                 audio_path = f"{temp_dir}/audio_{idx}.mp3"
-                try:
-                    asyncio.run(generate_audio_async(paragraph_text, v_id, audio_path))
-                except Exception as e:
-                    app_state["status_text"] = f"Audio generation failed for scene {idx + 1}: {str(e)}"
-                    continue
+                asyncio.run(generate_audio_async(paragraph_text, v_id, audio_path))
 
                 # 2. Download Selected Video Asset
                 video_path = f"{temp_dir}/video_{idx}.mp4"
@@ -203,12 +199,12 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
                     continue
 
-                # 3. Use MoviePy v2 to Fit & Merge Audio with Video
+                # 3. Use Modern MoviePy v2 to Fit & Merge Audio with Video
                 try:
                     audio_clip = AudioFileClip(audio_path)
                     video_clip = VideoFileClip(video_path)
 
-                    # Ensure video duration matches audio using immutable MoviePy v2 chain configurations
+                    # Seamlessly match durations using standard v2 syntax
                     if video_clip.duration < audio_clip.duration:
                         video_clip = video_clip.with_effects([vfx.loop(duration=audio_clip.duration)])
                     else:
@@ -231,7 +227,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 final_timeline = concatenate_videoclips(video_clips, method="compose")
                 output_filename = f"static/Rendered_Project_{project_id}.mp4"
                 
-                app_state["status_text"] = "Rendering MP4 file (using ultrafast profile)..."
+                app_state["status_text"] = "Rendering MP4 video stream..."
                 final_timeline.write_videofile(
                     output_filename, 
                     fps=24, 
@@ -431,7 +427,7 @@ HTML_TEMPLATE = """
         .main-display { background-color: rgba(0,0,0,0.4); color: #f1f1f1; font-family: monospace; font-size: 14px; min-height: 350px; }
         .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
         .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
-        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; }
+        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; position: relative; }
         .video-preview-card.selected { border-color: #1a9966 !important; transform: scale(1.03); background-color: #112211 !important; }
     </style>
 </head>
@@ -508,7 +504,7 @@ HTML_TEMPLATE = """
 
         document.getElementById('projectSelector').addEventListener('change', loadProject);
 
-        // Fixed Event Delegation for dynamic buttons/images
+        // Fixed Event Delegation for dynamically populated elements
         document.addEventListener('click', (e) => {
             const fetchBtn = e.target.closest('.fetch-video-btn');
             if (fetchBtn) {
@@ -560,7 +556,6 @@ HTML_TEMPLATE = """
         if (mode === 'video') {
             document.getElementById('standardTextContainer').classList.add('d-none');
             document.getElementById('videoStudioContainer').classList.remove('d-none');
-            // Clean fix for async race condition
             fetch(`/api/get_project?id=${currentProjectId}&view_mode=content`)
                 .then(res => res.json())
                 .then(data => {
@@ -579,8 +574,7 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        // Split handling robust to dynamic double spacing variations
-        localParagraphs = rawText.split(/\\n\\s*\\n/)
+        localParagraphs = rawText.split('\\n\\n')
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
 
@@ -606,7 +600,7 @@ HTML_TEMPLATE = """
         buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
         const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
+        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters...</div>";
 
         fetch('/api/suggest_videos', {
             method: 'POST',
@@ -615,10 +609,10 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Search Completed: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Check your Pexels key config.</div>";
                 return;
             }
             data.videos.forEach(vid => {
@@ -628,7 +622,7 @@ HTML_TEMPLATE = """
                     <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
                         <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
-                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
+                        <div class="p-1"><span class="small text-muted">Choose</span></div>
                     </div>
                 `;
                 container.appendChild(col);
@@ -753,3 +747,8 @@ HTML_TEMPLATE = """
 </script>
 </body>
 </html>
+"""
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
