@@ -18,7 +18,7 @@ OPENROUTER_API_KEY = "sk-or-v1-160556acecef97460c2f04d57ae69eeb9ed76965f64ddc258
 MODEL = "openrouter/auto"
 
 # Get a free API Key from https://www.pexels.com/api/
-PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
+PEXELS_API_KEY = "YOUR_PEXELS_FREE_API_KEY" 
 
 VOICE_MAP = {
     "US - Male (Andrew)": "en-US-AndrewNeural",
@@ -269,7 +269,7 @@ def suggest_videos():
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
+    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
     headers = {"Authorization": PEXELS_API_KEY}
@@ -393,7 +393,7 @@ HTML_TEMPLATE = """
     
     <div class="card p-3 mb-3">
         <div class="row g-2">
-            <div class="col-md-9"><select id="projectSelector" class="form-select" onchange="loadProject()"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1][:40] }}</option>{% endfor %}</select></div>
+            <div class="col-md-9"><select id="projectSelector" class="form-select" onchange="loadProject()"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1] }}</option>{% endfor %}</select></div>
             <div class="col-md-3"><button class="btn btn-primary w-100" style="background-color: #336699;" onclick="clearForNew()">New</button></div>
         </div>
     </div>
@@ -401,7 +401,7 @@ HTML_TEMPLATE = """
     <div class="card p-3 mb-3">
         <div class="row g-2 mb-2">
             <div class="col-md-8"><input type="text" id="topicInput" class="form-control" placeholder="Main Theme or Book Title..."></div>
-            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option></select></div>
+            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option><option value="Suspenseful">Suspenseful</option><option value="Inspirational">Inspirational</option></select></div>
         </div>
         <div class="row g-2 mb-2">
             <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;" onclick="buildOutline()">1. Build 8-Beat Outline</button></div>
@@ -496,13 +496,9 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        // 1. Clean out the structural chapter markdown lines globally so they don't break text blocks
-        let cleanText = rawText.replace(/^---.*---$/gm, "");
-
-        // 2. Use double backslashes so Python passes literal '\n' text to the web browser
-        localParagraphs = cleanText.split('\\n')
+        localParagraphs = rawText.split('\\n\\n')
             .map(p => p.trim())
-            .filter(p => p.length > 10);
+            .filter(p => p.length > 10 && !p.startsWith('---'));
 
         if(localParagraphs.length === 0) {
             track.innerHTML = "<div class='text-muted p-3 text-center'>Write a chapter under Content View to generate text segments.</div>";
@@ -513,18 +509,19 @@ HTML_TEMPLATE = """
             const block = document.createElement('div');
             block.className = "paragraph-block";
             block.innerHTML = `
-                <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(${index}, this)">Suggest Relevant Videos</button>
-                <div id="suggestions_${index}" class="row g-2 my-1"></div>
+                <p class="mb-2 text-light"><strong>Scene \${index+1}:</strong> \${para}</p>
+                <button class="btn btn-sm btn-outline-warning mb-2" onclick="fetchVideoSuggestions(\${index}, this)">Suggest Relevant Videos</button>
+                <div id="suggestions_\${index}" class="row g-2 my-1"></div>
             `;
             track.appendChild(block);
         });
     }
+
     function fetchVideoSuggestions(index, buttonEl) {
         buttonEl.disabled = true;
         buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
-        const container = document.getElementById(`suggestions_${index}`);
+        const container = document.getElementById(`suggestions_\${index}`);
         container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
 
         fetch('/api/suggest_videos', {
@@ -534,7 +531,7 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Search Completed via matching: [\${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
                 container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
@@ -544,9 +541,9 @@ HTML_TEMPLATE = """
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" onclick="selectVideoClip(${index}, this)">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
-                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
+                    <div class="card bg-dark video-preview-card text-center" data-url="\${vid.download_url}" onclick="selectVideoClip(\${index}, this)">
+                        <img src="\${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: \${vid.id}</span>
                         <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
                     </div>
                 `;
@@ -556,7 +553,7 @@ HTML_TEMPLATE = """
     }
 
     function selectVideoClip(sceneIndex, element) {
-        const parent = document.getElementById(`suggestions_${sceneIndex}`);
+        const parent = document.getElementById(`suggestions_\${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
         element.setAttribute('data-selected-scene', 'true');
@@ -571,7 +568,7 @@ HTML_TEMPLATE = """
         for(let i=0; i<blocks.length; i++) {
             const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
             if(!selectedClip) {
-                alert(`Please select a video preview clip for Scene ${i+1} before merging.`);
+                alert(`Please select a video preview clip for Scene \${i+1} before merging.`);
                 return;
             }
             storyboardArray.push({
@@ -622,7 +619,7 @@ HTML_TEMPLATE = """
 
     function exportDocx() {
         if(!currentProjectId) return alert("No project loaded!");
-        window.location.href = `/download/docx/${currentProjectId}`;
+        window.location.href = `/download/docx/\${currentProjectId}`;
     }
 
     function pollStatus() {
@@ -644,10 +641,10 @@ HTML_TEMPLATE = """
                 
                 let downloadHtml = "";
                 if (state.last_generated_audio) {
-                    downloadHtml += `<a href="/${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download MP3</a>`;
+                    downloadHtml += `<a href="/\${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download MP3</a>`;
                 }
                 if (state.last_generated_video) {
-                    downloadHtml += `<a href="/${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
+                    downloadHtml += `<a href="/\${state.last_generated_video}" class="btn btn-sm btn-info text-white" download>⬇ Download Finished MP4 Video</a>`;
                 }
                 document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
 
