@@ -171,6 +171,9 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     final_timeline = None
     temp_dir = f"static/temp/project_{project_id}"
     
+    # Track granular exceptions to prevent error wiping
+    pipeline_errors = []
+    
     try:
         os.makedirs(temp_dir, exist_ok=True)
         v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
@@ -182,16 +185,20 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 video_url = item.get('video_url')
 
                 if not paragraph_text or not video_url:
-                    app_state["status_text"] = f"Skipping scene {idx + 1} - missing data"
+                    pipeline_errors.append(f"Scene {idx + 1}: Missing text or video URL segment.")
                     continue
 
                 app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
 
                 # 1. Generate Voiceover Audio Chunk
                 audio_path = f"{temp_dir}/audio_{idx}.mp3"
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
+                try:
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
+                except Exception as tts_err:
+                    pipeline_errors.append(f"Scene {idx + 1} Speech Generation Failed: {str(tts_err)}")
+                    continue
 
                 # 2. Download Selected Video Asset
                 video_path = f"{temp_dir}/video_{idx}.mp4"
@@ -202,11 +209,11 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                         for chunk in v_res.iter_content(chunk_size=1024*1024):
                             if chunk: 
                                 f.write(chunk)
-                except requests.RequestException as e:
-                    app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
+                except requests.RequestException as net_err:
+                    pipeline_errors.append(f"Scene {idx + 1} Video Download Failed (Likely Expired Cache Link): {str(net_err)}")
                     continue
 
-                # 3. Fit & Merge Audio with Video (Natural Loops rather than speedx warping)
+                # 3. Fit & Merge Audio with Video
                 try:
                     audio_clip = AudioFileClip(audio_path)
                     video_clip = VideoFileClip(video_path)
@@ -220,18 +227,17 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     video_clip = video_clip.set_audio(audio_clip)
                     video_clips.append(video_clip)
                     valid_scenes += 1
-                except Exception as e:
-                    app_state["status_text"] = f"Error processing scene {idx + 1}: {str(e)}"
+                except Exception as moviepy_err:
+                    pipeline_errors.append(f"Scene {idx + 1} MoviePy Core Error (Check FFmpeg): {str(moviepy_err)}")
                     continue
                     
             except Exception as e:
-                app_state["status_text"] = f"Scene {idx + 1} processing error: {str(e)}"
+                pipeline_errors.append(f"Scene {idx + 1} Unexpected Loop Error: {str(e)}")
                 continue
 
         if video_clips and valid_scenes > 0:
             try:
                 app_state["status_text"] = f"Compiling {valid_scenes} scenes into final video..."
-                # Enforce standard dimension size to completely avoid frame scale errors
                 final_timeline = concatenate_videoclips(video_clips, method="compose", size=(1920, 1080))
                 output_filename = f"static/Rendered_Project_{project_id}.mp4"
                 
@@ -241,39 +247,29 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 app_state["status_text"] = f"Video Production Complete: {output_filename}"
                 app_state["last_generated_video"] = output_filename
             except Exception as e:
-                app_state["status_text"] = f"Video rendering failed: {str(e)}"
+                app_state["status_text"] = f"Master Render Compilation failed: {str(e)}"
         else:
-            app_state["status_text"] = f"Pipeline Error: Only {valid_scenes} valid scene(s) processed."
+            # Display the precise underlying error that broke scene processing
+            last_error = pipeline_errors[-1] if pipeline_errors else "No storyboard elements were passed from UI."
+            app_state["status_text"] = f"Pipeline Error: {last_error}"
 
     except Exception as e:
-        app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
+        app_state["status_text"] = f"Render Pipeline Critical Failure: {str(e)}"
     finally:
-        # Strict explicit structural resource cleanup sequence
+        # Resource cleanup
         try:
             if final_timeline:
-                try: 
-                    final_timeline.close()
-                except: 
-                    pass
-            
+                final_timeline.close()
             for clip in video_clips:
-                try:
-                    if clip.audio:
-                        clip.audio.close()
-                    clip.close()
-                except:
-                    pass
-            
+                if clip.audio:
+                    clip.audio.close()
+                clip.close()
             if os.path.exists(temp_dir):
-                try:
-                    shutil.rmtree(temp_dir)
-                except:
-                    pass
+                shutil.rmtree(temp_dir)
         except:
             pass
             
         app_state["is_processing"] = False
-
 # --- Web Endpoints ---
 @app.route('/')
 def index():
