@@ -7,6 +7,7 @@ import edge_tts
 import re
 import shutil
 import math
+import json
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
@@ -46,6 +47,8 @@ def init_db():
         cur = conn.cursor()
         cur.execute("CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY, topic TEXT, outline TEXT)")
         cur.execute("CREATE TABLE IF NOT EXISTS chapters (id INTEGER PRIMARY KEY, project_id INTEGER, chapter_number INTEGER, content TEXT, summary TEXT)")
+        # New persistent table for caching video suggestion payloads
+        cur.execute("CREATE TABLE IF NOT EXISTS video_cache (paragraph_text TEXT PRIMARY KEY, json_data TEXT)")
         conn.commit()
 
 init_db()
@@ -203,12 +206,11 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
                     continue
 
-                # 3. Fit & Merge Audio with Video (Looping instead of Stretching)
+                # 3. Fit & Merge Audio with Video (Natural Loops rather than speedx warping)
                 try:
                     audio_clip = AudioFileClip(audio_path)
                     video_clip = VideoFileClip(video_path)
 
-                    # Seamless Loop Logic: If the video is shorter than the speech timeline, chain copies
                     if video_clip.duration < audio_clip.duration:
                         num_repeats = math.ceil(audio_clip.duration / video_clip.duration)
                         video_clip = concatenate_videoclips([video_clip] * num_repeats).subclip(0, audio_clip.duration)
@@ -228,12 +230,12 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
         if video_clips and valid_scenes > 0:
             try:
-                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final master video..."
-                # Method compose + aspect enforcement normalizes layout scales safely
+                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final video..."
+                # Enforce standard dimension size to completely avoid frame scale errors
                 final_timeline = concatenate_videoclips(video_clips, method="compose", size=(1920, 1080))
                 output_filename = f"static/Rendered_Project_{project_id}.mp4"
                 
-                app_state["status_text"] = "Rendering 1080p MP4 file (this may take a few minutes)..."
+                app_state["status_text"] = "Rendering MP4 file (this may take a few minutes)..."
                 final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
                 
                 app_state["status_text"] = f"Video Production Complete: {output_filename}"
@@ -309,8 +311,19 @@ def suggest_videos():
         
     data = request.json
     paragraph = data.get('text', '').strip()
+    force_refresh = data.get('force_refresh', False)
     if not paragraph: return jsonify({"videos": []})
 
+    # Read from local Database Cache first if force_refresh is false
+    if not force_refresh:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT json_data FROM video_cache WHERE paragraph_text=?", (paragraph,))
+            row = cur.fetchone()
+            if row:
+                return jsonify(json.loads(row[0]))
+
+    # Cache miss or explicit refresh command: Fetch metadata downstream
     kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
     search_query = call_api(kw_prompt).strip().replace('"', '')
 
@@ -321,16 +334,24 @@ def suggest_videos():
         res = requests.get(url, headers=headers, timeout=10).json()
         suggestions = []
         for v in res.get('videos', []):
-            files_desc = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0), reverse=True)
-            files_asc = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
-            if files_desc:
+            files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
+            if files:
                 suggestions.append({
                     "id": v['id'],
                     "preview_image": v['image'],
-                    "preview_video": files_asc[0]['link'], # Low res version for smooth browser hover streams
-                    "download_url": files_desc[0]['link']   # High res version for structural rendering pipeline
+                    "download_url": files[0]['link']
                 })
-        return jsonify({"videos": suggestions, "keyword_used": search_query})
+        
+        response_payload = {"videos": suggestions, "keyword_used": search_query}
+        
+        # Save output structured payload directly into DB
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("INSERT OR REPLACE INTO video_cache (paragraph_text, json_data) VALUES (?, ?)", 
+                        (paragraph, json.dumps(response_payload)))
+            conn.commit()
+
+        return jsonify(response_payload)
     except Exception as e:
         return jsonify({"videos": [], "error": str(e)})
 
@@ -427,10 +448,9 @@ HTML_TEMPLATE = """
         .main-display { background-color: rgba(0,0,0,0.4); color: #f1f1f1; font-family: monospace; font-size: 14px; min-height: 350px; }
         .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
         .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
-        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; background: #07080c; border-radius: 6px; overflow: hidden; }
+        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; border-radius: 6px; overflow: hidden; }
         .video-preview-card:hover { border-color: #336699; }
-        .video-preview-card.selected { border-color: #1a9966 !important; transform: scale(1.02); box-shadow: 0 0 12px rgba(26,153,102,0.4); }
-        .preview-video-element { width: 100%; height: 120px; object-fit: cover; background: #000; display: block; }
+        .video-preview-card.selected { border-color: #1a9966 !important; transform: scale(1.02); box-shadow: 0 0 10px rgba(26,153,102,0.4); }
     </style>
 </head>
 <body>
@@ -492,7 +512,7 @@ HTML_TEMPLATE = """
     let isProcessing = false;
     let localParagraphs = [];
 
-    // All unified button event delegations
+    // ===== EVENT DELEGATION - Unified Event Bindings =====
     document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('btnViewOutline').addEventListener('click', () => setViewMode('outline'));
         document.getElementById('btnViewContent').addEventListener('click', () => setViewMode('content'));
@@ -507,29 +527,19 @@ HTML_TEMPLATE = """
 
         document.getElementById('projectSelector').addEventListener('change', loadProject);
 
-        // Global delegate for dynamically generated studio triggers (fixed memory leak)
+        // Global delegate handler for dynamic elements to completely avoid event leaks
         document.addEventListener('click', (e) => {
             if (e.target.classList.contains('fetch-video-btn')) {
                 const index = parseInt(e.target.dataset.sceneIndex);
-                fetchVideoSuggestions(index, e.target);
+                // Detect if the scene button was previously triggered to force a fresh re-search
+                const wasSearchedBefore = e.target.getAttribute('data-searched') === 'true';
+                fetchVideoSuggestions(index, e.target, wasSearchedBefore);
             }
             
-            const targetCard = e.target.closest('.video-preview-card');
-            if (targetCard) {
-                const sceneIndex = parseInt(targetCard.dataset.scene);
-                selectVideoClip(sceneIndex, targetCard);
-            }
-        });
-
-        // Hover stream actions for interactive cards
-        document.addEventListener('mouseover', (e) => {
-            if (e.target.classList.contains('preview-video-element')) {
-                e.target.play().catch(() => {});
-            }
-        });
-        document.addEventListener('mouseout', (e) => {
-            if (e.target.classList.contains('preview-video-element')) {
-                e.target.pause();
+            const cardElement = e.target.closest('.video-preview-card');
+            if (cardElement) {
+                const sceneIndex = parseInt(cardElement.getAttribute('data-scene'));
+                selectVideoClip(sceneIndex, cardElement);
             }
         });
     });
@@ -597,31 +607,37 @@ HTML_TEMPLATE = """
             block.className = "paragraph-block";
             block.innerHTML = `
                 <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2 fetch-video-btn" data-scene-index="${index}">Suggest Relevant Videos</button>
+                <button class="btn btn-sm btn-outline-warning mb-2 fetch-video-btn" data-scene-index="${index}" data-searched="false">Suggest Relevant Videos</button>
                 <div id="suggestions_${index}" class="row g-2 my-1"></div>
             `;
             track.appendChild(block);
         });
     }
 
-    function fetchVideoSuggestions(index, buttonEl) {
+    function fetchVideoSuggestions(index, buttonEl, forceRefresh = false) {
         buttonEl.disabled = true;
-        buttonEl.innerText = "Searching Pexels...";
+        buttonEl.innerText = forceRefresh ? "Refreshing Matrix..." : "Loading Pipeline Assets...";
+        
         const paraText = localParagraphs[index];
         const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
+        container.innerHTML = "<div class='text-info small px-2'>Processing query context parameters...</div>";
 
         fetch('/api/suggest_videos', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ text: paraText })
+            body: JSON.stringify({ text: paraText, force_refresh: forceRefresh })
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Matched via: [${data.keyword_used || 'General'}]`;
+            buttonEl.disabled = false; // Re-enable click instantly to allow subsequent adjustments
+            buttonEl.setAttribute('data-searched', 'true');
+            buttonEl.innerText = `Matched via: [${data.keyword_used || 'General'}] (Click to Re-search)`;
+            buttonEl.classList.remove('btn-outline-warning');
+            buttonEl.classList.add('btn-outline-info');
+            
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Check API key.</div>";
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
                 return;
             }
             data.videos.forEach(vid => {
@@ -629,13 +645,18 @@ HTML_TEMPLATE = """
                 col.className = "col-3";
                 col.innerHTML = `
                     <div class="card bg-dark video-preview-card text-center position-relative" data-url="${vid.download_url}" data-scene="${index}">
-                        <video src="${vid.preview_video}" class="preview-video-element" muted loop preload="none" poster="${vid.preview_image}"></video>
+                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
-                        <div class="p-1"><span class="small text-muted" style="font-size:11px;">Hover to Play / Click to Choose</span></div>
+                        <div class="p-1"><span class="small text-muted" style="font-size: 11px;">Click to Choose</span></div>
                     </div>
                 `;
                 container.appendChild(col);
             });
+        })
+        .catch(err => {
+            buttonEl.disabled = false;
+            buttonEl.innerText = "Error encountered. Retry?";
+            container.innerHTML = `<div class='text-danger small px-2'>Error: ${err}</div>`;
         });
     }
 
