@@ -6,6 +6,7 @@ import asyncio
 import edge_tts
 import re
 import shutil
+import math
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
@@ -202,16 +203,17 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
                     continue
 
-                # 3. Use MoviePy to Fit & Merge Audio with Video
+                # 3. Fit & Merge Audio with Video (Looping instead of Stretching)
                 try:
                     audio_clip = AudioFileClip(audio_path)
                     video_clip = VideoFileClip(video_path)
 
-                    # Ensure video duration matches audio
+                    # Seamless Loop Logic: If the video is shorter than the speech timeline, chain copies
                     if video_clip.duration < audio_clip.duration:
-                        video_clip = video_clip.speedx(audio_clip.duration / video_clip.duration)
+                        num_repeats = math.ceil(audio_clip.duration / video_clip.duration)
+                        video_clip = concatenate_videoclips([video_clip] * num_repeats).subclip(0, audio_clip.duration)
                     else:
-                        video_clip = video_clip.subclip(0, min(audio_clip.duration, video_clip.duration))
+                        video_clip = video_clip.subclip(0, audio_clip.duration)
 
                     video_clip = video_clip.set_audio(audio_clip)
                     video_clips.append(video_clip)
@@ -226,11 +228,12 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
         if video_clips and valid_scenes > 0:
             try:
-                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final video..."
-                final_timeline = concatenate_videoclips(video_clips, method="compose")
+                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final master video..."
+                # Method compose + aspect enforcement normalizes layout scales safely
+                final_timeline = concatenate_videoclips(video_clips, method="compose", size=(1920, 1080))
                 output_filename = f"static/Rendered_Project_{project_id}.mp4"
                 
-                app_state["status_text"] = "Rendering MP4 file (this may take a few minutes)..."
+                app_state["status_text"] = "Rendering 1080p MP4 file (this may take a few minutes)..."
                 final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
                 
                 app_state["status_text"] = f"Video Production Complete: {output_filename}"
@@ -259,7 +262,6 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 except:
                     pass
             
-            # Clean up temporary files
             if os.path.exists(temp_dir):
                 try:
                     shutil.rmtree(temp_dir)
@@ -319,12 +321,14 @@ def suggest_videos():
         res = requests.get(url, headers=headers, timeout=10).json()
         suggestions = []
         for v in res.get('videos', []):
-            files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
-            if files:
+            files_desc = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0), reverse=True)
+            files_asc = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
+            if files_desc:
                 suggestions.append({
                     "id": v['id'],
                     "preview_image": v['image'],
-                    "download_url": files[0]['link']
+                    "preview_video": files_asc[0]['link'], # Low res version for smooth browser hover streams
+                    "download_url": files_desc[0]['link']   # High res version for structural rendering pipeline
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
@@ -423,8 +427,10 @@ HTML_TEMPLATE = """
         .main-display { background-color: rgba(0,0,0,0.4); color: #f1f1f1; font-family: monospace; font-size: 14px; min-height: 350px; }
         .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
         .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
-        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; }
-        .video-preview-card.selected { border-color: #1a9966; transform: scale(1.03); }
+        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; background: #07080c; border-radius: 6px; overflow: hidden; }
+        .video-preview-card:hover { border-color: #336699; }
+        .video-preview-card.selected { border-color: #1a9966 !important; transform: scale(1.02); box-shadow: 0 0 12px rgba(26,153,102,0.4); }
+        .preview-video-element { width: 100%; height: 120px; object-fit: cover; background: #000; display: block; }
     </style>
 </head>
 <body>
@@ -486,14 +492,12 @@ HTML_TEMPLATE = """
     let isProcessing = false;
     let localParagraphs = [];
 
-    // ===== EVENT DELEGATION - All button events handled here =====
+    // All unified button event delegations
     document.addEventListener('DOMContentLoaded', () => {
-        // View mode buttons
         document.getElementById('btnViewOutline').addEventListener('click', () => setViewMode('outline'));
         document.getElementById('btnViewContent').addEventListener('click', () => setViewMode('content'));
         document.getElementById('btnViewVideo').addEventListener('click', () => setViewMode('video'));
 
-        // Action buttons
         document.getElementById('btnNew').addEventListener('click', clearForNew);
         document.getElementById('btnOutline').addEventListener('click', buildOutline);
         document.getElementById('btnChapter').addEventListener('click', writeChapter);
@@ -501,8 +505,33 @@ HTML_TEMPLATE = """
         document.getElementById('btnDocx').addEventListener('click', exportDocx);
         document.getElementById('btnRenderVideo').addEventListener('click', compileFinalVideo);
 
-        // Project selector
         document.getElementById('projectSelector').addEventListener('change', loadProject);
+
+        // Global delegate for dynamically generated studio triggers (fixed memory leak)
+        document.addEventListener('click', (e) => {
+            if (e.target.classList.contains('fetch-video-btn')) {
+                const index = parseInt(e.target.dataset.sceneIndex);
+                fetchVideoSuggestions(index, e.target);
+            }
+            
+            const targetCard = e.target.closest('.video-preview-card');
+            if (targetCard) {
+                const sceneIndex = parseInt(targetCard.dataset.scene);
+                selectVideoClip(sceneIndex, targetCard);
+            }
+        });
+
+        // Hover stream actions for interactive cards
+        document.addEventListener('mouseover', (e) => {
+            if (e.target.classList.contains('preview-video-element')) {
+                e.target.play().catch(() => {});
+            }
+        });
+        document.addEventListener('mouseout', (e) => {
+            if (e.target.classList.contains('preview-video-element')) {
+                e.target.pause();
+            }
+        });
     });
 
     function loadProject() {
@@ -573,18 +602,6 @@ HTML_TEMPLATE = """
             `;
             track.appendChild(block);
         });
-
-        // Event delegation for dynamically created buttons
-        document.addEventListener('click', (e) => {
-            if (e.target.classList.contains('fetch-video-btn')) {
-                const index = parseInt(e.target.dataset.sceneIndex);
-                fetchVideoSuggestions(index, e.target);
-            }
-            if (e.target.classList.contains('video-preview-card')) {
-                const sceneIndex = parseInt(e.target.closest('div[id^="suggestions_"]').id.split('_')[1]);
-                selectVideoClip(sceneIndex, e.target);
-            }
-        });
     }
 
     function fetchVideoSuggestions(index, buttonEl) {
@@ -601,20 +618,20 @@ HTML_TEMPLATE = """
         })
         .then(res => res.json())
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Matched via: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Check API key.</div>";
                 return;
             }
             data.videos.forEach(vid => {
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                    <div class="card bg-dark video-preview-card text-center position-relative" data-url="${vid.download_url}" data-scene="${index}">
+                        <video src="${vid.preview_video}" class="preview-video-element" muted loop preload="none" poster="${vid.preview_image}"></video>
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
-                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
+                        <div class="p-1"><span class="small text-muted" style="font-size:11px;">Hover to Play / Click to Choose</span></div>
                     </div>
                 `;
                 container.appendChild(col);
@@ -626,7 +643,6 @@ HTML_TEMPLATE = """
         const parent = document.getElementById(`suggestions_${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
-        element.setAttribute('data-selected-scene', 'true');
     }
 
     function compileFinalVideo() {
