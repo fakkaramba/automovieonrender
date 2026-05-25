@@ -711,6 +711,8 @@ HTML_TEMPLATE = """
 </body>
 </html>
 """
-
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    # Dynamically pick up Render's assigned port, fallback to 5000 locally
+    port = int(os.environ.get("PORT", 5000))
+    # Bind to 0.0.0.0 so the platform can route external traffic to your Flask app
+    app.run(host="0.0.0.0", port=port)
