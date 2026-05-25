@@ -1,8 +1,8 @@
 Flask==3.0.2
 requests==2.31.0
-edge-tts==6.1.9
-moviepy==1.0.3
 python-docx==1.1.0
-kokoro
-soundfile
-numpy
+moviepy==1.0.3
+kokoro-onnx==0.5.0
+soundfile==0.12.1
+numpy==1.26.4
+onnxruntime==1.17.1

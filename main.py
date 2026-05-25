@@ -2,18 +2,13 @@ import os
 import sqlite3
 import threading
 import requests
-import asyncio
 import re
 import shutil
-import math
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
-
-# --- Kokoro Offline TTS Integrations ---
-from kokoro import KPipeline
 import soundfile as sf
-import numpy as np
+from kokoro_onnx import Kokoro
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -24,15 +19,13 @@ OPENROUTER_API_KEY = "sk-or-v1-160556acecef97460c2f04d57ae69eeb9ed76965f64ddc258
 MODEL = "openrouter/auto"
 PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
 
-# Kokoro Local Voice Profiles
+# Map your original voice configurations to lightweight ONNX Voice Weights
 VOICE_MAP = {
-    "Kokoro - Female (Heart)": "af_heart",
-    "Kokoro - Female (Bella)": "af_bella",
-    "Kokoro - Female (Nicole)": "af_nicole",
-    "Kokoro - Male (Michael)": "am_michael",
-    "Kokoro - Male (Adam)": "am_adam",
-    "Kokoro - UK Female (Emma)": "bf_emma",
-    "Kokoro - UK Male (George)": "bm_george"
+    "US - Male (Andrew)": "am_adam",
+    "US - Female (Ava)": "af_heart",
+    "UK - Female (Sonia)": "bf_emma",
+    "UK - Male (Ryan)": "bm_george",
+    "AU - Female (Natasha)": "af_bella"
 }
 
 app_state = {
@@ -42,15 +35,32 @@ app_state = {
     "last_generated_video": None
 }
 
-# Global dictionary to cache language models in memory
-KOKORO_PIPELINES = {}
+# --- On-Demand Model Asset Loader ---
+MODEL_PATH = "kokoro-v1.0.onnx"
+VOICES_PATH = "voices-v1.0.bin"
 
-def get_kokoro_pipeline(lang_code):
-    if lang_code not in KOKORO_PIPELINES:
-        # 'a' = American English, 'b' = British English
-        KOKORO_PIPELINES[lang_code] = KPipeline(lang_code=lang_code)
-    return KOKORO_PIPELINES[lang_code]
+def download_model_files():
+    if not os.path.exists(MODEL_PATH):
+        print("Downloading Kokoro ONNX Weights (~300MB)...")
+        url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+        r = requests.get(url, stream=True)
+        with open(MODEL_PATH, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                if chunk: f.write(chunk)
+    if not os.path.exists(VOICES_PATH):
+        print("Downloading Voices binary schema...")
+        url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+        r = requests.get(url, stream=True)
+        with open(VOICES_PATH, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                if chunk: f.write(chunk)
 
+print("Verifying audio model footprint packages...")
+download_model_files()
+kokoro_engine = Kokoro(MODEL_PATH, VOICES_PATH)
+print("Kokoro ONNX Engine Initialized Successfully.")
+
+# --- Database Layout ---
 def get_db():
     conn = sqlite3.connect(DB_NAME, check_same_thread=False)
     return conn
@@ -65,7 +75,7 @@ def init_db():
 init_db()
 
 # --- Core Helper Logics ---
-def call_api(prompt, tone="Cinematic"):
+def call_api(prompt):
     headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
     payload = {
         "model": MODEL, 
@@ -77,669 +87,459 @@ def call_api(prompt, tone="Cinematic"):
     response = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=360)
     return response.json()["choices"][0]["message"]["content"]
 
-# --- Async Local Audio Worker ---
-async def generate_audio_async(text, voice_id, filename):
-    """
-    Runs Kokoro audio generation in a safe thread pool to prevent blocking 
-    the async pipeline architecture.
-    """
-    def _run_generation():
-        lang = 'b' if voice_id.startswith('b') else 'a'
-        pipeline = get_kokoro_pipeline(lang)
-        
-        # Kokoro breaks up massive paragraphs automatically via split_pattern
-        generator = pipeline(text, voice=voice_id, speed=1.0, split_pattern=r'\n+')
-        
-        audio_segments = []
-        for _, _, audio in generator:
-            if audio is not None:
-                audio_segments.append(audio)
-        
-        if not audio_segments:
-            raise Exception("Kokoro local engine generated an empty audio output.")
-            
-        # Concatenate audio chunks and output a native 24000Hz structural WAV file
-        final_audio = np.concatenate(audio_segments)
-        sf.write(filename, final_audio, 24000)
+def generate_voice_audio(text, voice_id, output_path):
+    """Generates speech via ONNX without leveraging massive PyTorch layers"""
+    lang = "en-gb" if voice_id.startswith(("bf_", "bm_")) else "en-us"
+    samples, sample_rate = kokoro_engine.create(text=text, voice=voice_id, speed=1.0, lang=lang)
+    sf.write(output_path, samples, sample_rate)
 
-    await asyncio.to_thread(_run_generation)
-
-# --- Background Threads ---
+# --- Background Worker Pipelines ---
 def run_outline_logic(topic, tone):
     global app_state
     try:
         prompt = (
             f"Create a 10-chapter table of content for a {tone} podcast: '{topic}'.\n"
             "CRITICAL: For EACH chapter, provide exactly 2 specific sub-beats/subheadings starting with a hyphen (-).\n"
-            "Format: Chapter X: [Chapter Title]\n- Sub-beat 1\n- Sub-beat 2...\n- Sub-beat 8\n"
-            "Do NOT use markdown (* or #). Standard descriptive ebook format only."
+            "Format: Chapter X: [Chapter Title]\n- Sub-beat 1\n- Sub-beat 2\n"
+            "Do NOT use markdown. Standard descriptive layout only."
         )
-        outline = call_api(prompt, tone)
+        outline = call_api(prompt)
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("INSERT INTO project (topic, outline) VALUES (?, ?)", (topic, outline))
             conn.commit()
-            project_id = cur.lastrowid
         app_state["status_text"] = "Ultra-Detailed Outline Crafted."
-        app_state["current_project_id"] = project_id
     except Exception as e:
-        app_state["status_text"] = f"Error: {e}"
+        app_state["status_text"] = f"Outline Generation Error: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
-def run_chapter_logic(project_id, tone):
+def run_content_logic(project_id, chapter_title, tone):
     global app_state
     try:
-        with get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT topic, outline FROM project WHERE id=?", (project_id,))
-            row = cur.fetchone()
-        if not row:
-            app_state["status_text"] = "Project missing."
-            app_state["is_processing"] = False
-            return
-        topic, outline = row
+        prompt = f"Write an ultra-detailed narrative chapter based on: '{chapter_title}' with a {tone} presentation style. Make it flow nicely as a continuous voice script."
+        content = call_api(prompt)
+        
+        summary_prompt = f"Provide a brief 1-sentence summarizing concept of this text: {content[:1000]}"
+        summary = call_api(summary_prompt)
+
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("SELECT MAX(chapter_number) FROM chapters WHERE project_id=?", (project_id,))
-            next_ch = (cur.fetchone()[0] or 0) + 1
+            max_ch = cur.fetchone()[0]
+            next_ch = (max_ch + 1) if max_ch else 1
             
-        pattern = rf"Chapter {next_ch}:(.*?)(?=Chapter {next_ch + 1}:|$)"
-        match = re.search(pattern, outline, re.DOTALL | re.IGNORECASE)
-        if not match:
-            app_state["status_text"] = f"Chapter {next_ch} not found in outline."
-            app_state["is_processing"] = False
-            return
-
-        subheadings = [s.strip() for s in match.group(1).split('\n') if s.strip().startswith('-')]
-        if not subheadings:
-            app_state["status_text"] = "No subheadings found. Check outline format."
-            app_state["is_processing"] = False
-            return
-
-        chapter_full_text = ""
-        current_context = "This is the very beginning of the chapter."
-
-        for idx, sub in enumerate(subheadings):
-            app_state["status_text"] = f"Generating Ch {next_ch} - Part {idx+1}/{len(subheadings)}..."
-            chunk_prompt = (
-                f"Book: {topic}. Chapter: {next_ch}. Current Sub-Beat: {sub}.\n"
-                f"Narrative Status: {current_context}\n"
-                f"Write a 500-word, descriptive truth for this specific part of the story. "
-            )
-            section_text = call_api(chunk_prompt, tone)
-            chapter_full_text += f"\n\n{section_text}"
-            current_context = call_api(f"Summarize the character's exact location and immediate concept state after this: {section_text[:1500]}", tone)
-
-        with get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO chapters (project_id, chapter_number, content, summary) VALUES (?,?,?,?)", 
-                        (project_id, next_ch, chapter_full_text.strip(), current_context))
+            cur.execute("INSERT INTO chapters (project_id, chapter_number, content, summary) VALUES (?, ?, ?, ?)",
+                        (project_id, next_ch, content, summary))
             conn.commit()
-        app_state["status_text"] = f"Ch {next_ch} Done."
+        app_state["status_text"] = f"Chapter {next_ch} Generation Complete!"
     except Exception as e:
-        app_state["status_text"] = f"Error: {e}"
+        app_state["status_text"] = f"Content Error: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
 def run_tts_logic(text, voice_name, project_id, view_mode):
     global app_state
     try:
-        v_id = VOICE_MAP.get(voice_name, "af_heart")
+        voice_id = VOICE_MAP.get(voice_name, "af_heart")
         filename = f"static/Story_{project_id}_Ch{view_mode}.wav"
         os.makedirs("static", exist_ok=True)
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(generate_audio_async(text, v_id, filename))
+        
+        generate_voice_audio(text, voice_id, filename)
+        
         app_state["status_text"] = f"Audio Exported: {filename}"
         app_state["last_generated_audio"] = filename
     except Exception as e:
-        app_state["status_text"] = f"Audio Error: {e}"
+        app_state["status_text"] = f"Audio Export Error: {str(e)}"
     finally:
         app_state["is_processing"] = False
 
-def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
+def run_video_generation_pipeline(project_id, chapter_number, voice_name):
     global app_state
-    video_clips = []
-    final_timeline = None
-    temp_dir = f"static/temp/project_{project_id}"
+    temp_dir = f"static/temp_{project_id}_{chapter_number}"
+    os.makedirs(temp_dir, exist_ok=True)
     
     try:
-        os.makedirs(temp_dir, exist_ok=True)
-        v_id = VOICE_MAP.get(voice_name, "af_heart")
-        valid_scenes = 0
-
-        for idx, item in enumerate(storyboard_data):
+        voice_id = VOICE_MAP.get(voice_name, "af_heart")
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT content FROM chapters WHERE project_id=? AND chapter_number=?", (project_id, chapter_number))
+            row = cur.fetchone()
+            
+        if not row or not row[0]:
+            app_state["status_text"] = "Error: Chapter data empty."
+            app_state["is_processing"] = False
+            return
+            
+        paragraphs = [p.strip() for p in row[0].split("\n") if p.strip()]
+        clips = []
+        
+        for idx, paragraph in enumerate(paragraphs):
+            app_state["status_text"] = f"Compiling segment {idx+1}/{len(paragraphs)}..."
+            
+            audio_path = f"{temp_dir}/audio_{idx}.wav"
+            generate_voice_audio(paragraph, voice_id, audio_path)
+            
+            kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
+            search_query = call_api(kw_prompt).strip().replace('"', '')
+            
+            headers = {"Authorization": PEXELS_API_KEY}
+            pexels_url = f"https://api.pexels.com/videos/search?query={requests.utils.quote(search_query)}&per_page=1"
+            video_url = None
+            
             try:
-                paragraph_text = item.get('text', '').strip()
-                video_url = item.get('video_url')
-
-                if not paragraph_text or not video_url:
-                    app_state["status_text"] = f"Skipping scene {idx + 1} - missing data"
-                    continue
-
-                app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
-
-                # 1. Generate Voiceover Audio Frame (Local Offline Execution)
-                audio_path = f"{temp_dir}/audio_{idx}.wav"
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
-
-                # 2. Download Selected Video Asset
-                video_path = f"{temp_dir}/video_{idx}.mp4"
+                res = requests.get(pexels_url, headers=headers, timeout=15).json()
+                if res.get("videos"):
+                    video_files = res["videos"][0].get("video_files", [])
+                    for vf in video_files:
+                        if vf.get("width") == 1920 or "hd" in vf.get("quality", ""):
+                            video_url = vf["link"]
+                            break
+                    if not video_url and video_files:
+                        video_url = video_files[0]["link"]
+            except:
+                pass
+                
+            if not video_url:  # Generic nature fallback
                 try:
-                    v_res = requests.get(video_url, stream=True, timeout=30)
-                    v_res.raise_for_status()
-                    with open(video_path, 'wb') as f:
-                        for chunk in v_res.iter_content(chunk_size=1024*1024):
-                            if chunk: 
-                                f.write(chunk)
-                except requests.RequestException as e:
-                    app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
+                    res = requests.get("https://api.pexels.com/videos/search?query=nature&per_page=1", headers=headers).json()
+                    video_url = res["videos"][0]["video_files"][0]["link"]
+                except:
                     continue
 
-                # 3. Use MoviePy to Fit & Merge Audio with Video
-                try:
-                    audio_clip = AudioFileClip(audio_path)
-                    video_clip = VideoFileClip(video_path)
-
-                    # Stretch or slice video asset dimension to mirror the audio length
-                    if video_clip.duration < audio_clip.duration:
-                        video_clip = video_clip.speedx(audio_clip.duration / video_clip.duration)
-                    else:
-                        video_clip = video_clip.subclip(0, min(audio_clip.duration, video_clip.duration))
-
-                    video_clip = video_clip.set_audio(audio_clip)
-                    video_clips.append(video_clip)
-                    valid_scenes += 1
-                except Exception as e:
-                    app_state["status_text"] = f"Error processing scene {idx + 1}: {str(e)}"
-                    continue
+            video_path = f"{temp_dir}/video_{idx}.mp4"
+            v_res = requests.get(video_url, stream=True)
+            with open(video_path, "wb") as f:
+                for chunk in v_res.iter_content(chunk_size=8192):
+                    if chunk: f.write(chunk)
                     
-            except Exception as e:
-                app_state["status_text"] = f"Scene {idx + 1} processing error: {str(e)}"
-                continue
-
-        if video_clips and valid_scenes > 0:
             try:
-                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final video..."
-                final_timeline = concatenate_videoclips(video_clips, method="compose")
-                output_filename = f"static/Rendered_Project_{project_id}.mp4"
+                audio_clip = AudioFileClip(audio_path)
+                video_clip = VideoFileClip(video_path)
                 
-                app_state["status_text"] = "Rendering MP4 file (this may take a few minutes)..."
-                final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
+                if video_clip.duration < audio_clip.duration:
+                    video_clip = video_clip.loop(duration=audio_clip.duration)
+                else:
+                    video_clip = video_clip.subclip(0, audio_clip.duration)
+                    
+                video_clip = video_clip.set_audio(audio_clip)
+                scene_output_path = f"{temp_dir}/scene_{idx}.mp4"
                 
-                app_state["status_text"] = f"Video Production Complete: {output_filename}"
-                app_state["last_generated_video"] = output_filename
-            except Exception as e:
-                app_state["status_text"] = f"Video rendering failed: {str(e)}"
+                # Single thread compilation prevents high CPU/RAM concurrency crashes
+                video_clip.write_videofile(scene_output_path, fps=24, codec="libx264", audio_codec="aac", logger=None, threads=1)
+                audio_clip.close()
+                video_clip.close()
+                
+                clips.append(VideoFileClip(scene_output_path))
+            except Exception as scene_err:
+                print(f"Scene compilation skipped: {scene_err}")
+                continue
+                
+        if clips:
+            app_state["status_text"] = "Stitching timeline chunks into final video file..."
+            final_video = concatenate_videoclips(clips, method="compose")
+            output_video_path = f"static/Finished_Video_Project_{project_id}_Ch{chapter_number}.mp4"
+            
+            final_video.write_videofile(output_video_path, fps=24, codec="libx264", audio_codec="aac", logger=None, threads=1)
+            final_video.close()
+            for c in clips: c.close()
+                
+            app_state["status_text"] = f"Video complete!"
+            app_state["last_generated_video"] = output_video_path
         else:
-            app_state["status_text"] = f"Pipeline Error: Only {valid_scenes} valid scene(s) processed."
-
+            app_state["status_text"] = "Video processing failed: No scenes were compiled."
     except Exception as e:
-        app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
+        app_state["status_text"] = f"Global Production Error: {str(e)}"
     finally:
-        # Resource cleanup sequence
-        try:
-            if final_timeline:
-                try: 
-                    final_timeline.close()
-                except: 
-                    pass
-            
-            for clip in video_clips:
-                try:
-                    if clip.audio:
-                        clip.audio.close()
-                    clip.close()
-                except:
-                    pass
-            
-            if os.path.exists(temp_dir):
-                try:
-                    shutil.rmtree(temp_dir)
-                except:
-                    pass
-        except:
-            pass
-            
+        shutil.rmtree(temp_dir, ignore_errors=True)
         app_state["is_processing"] = False
 
-# --- Web Endpoints ---
-@app.route('/')
+# --- Flask Endpoint Routing ---
+@app.route("/", methods=["GET"])
 def index():
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("SELECT id, topic FROM project ORDER BY id DESC")
         projects = cur.fetchall()
-    return render_template_string(HTML_TEMPLATE, projects=projects, voice_map=VOICE_MAP)
-
-@app.route('/api/get_project', methods=['GET'])
-def get_project():
-    project_id = request.args.get('id')
-    view_mode = request.args.get('view_mode', 'outline')
-    if not project_id: return jsonify({"content": "", "topic": ""})
-        
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT topic, outline FROM project WHERE id=?", (project_id,))
-        p_row = cur.fetchone()
-        if not p_row: return jsonify({"content": "Project not found.", "topic": ""})
-        topic, outline = p_row
-        
-        if view_mode == 'outline':
-            return jsonify({"content": outline, "topic": topic})
-        else:
-            cur.execute("SELECT chapter_number, content FROM chapters WHERE project_id=? ORDER BY chapter_number", (project_id,))
-            rows = cur.fetchall()
-            content = "\n\n".join([f"--- CHAPTER {ch} ---\n{cnt}" for ch, cnt in rows]) if rows else "No content yet."
-            return jsonify({"content": content, "topic": topic})
-
-@app.route('/api/suggest_videos', methods=['POST'])
-def suggest_videos():
-    if PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
-        return jsonify({"error": "Pexels API Key missing from app.py"}), 400
-        
-    data = request.json
-    paragraph = data.get('text', '').strip()
-    if not paragraph: return jsonify({"videos": []})
-
-    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
-    search_query = call_api(kw_prompt).strip().replace('"', '')
-
-    headers = {"Authorization": PEXELS_API_KEY}
-    url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
     
-    try:
-        res = requests.get(url, headers=headers, timeout=10).json()
-        suggestions = []
-        for v in res.get('videos', []):
-            files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
-            if files:
-                suggestions.append({
-                    "id": v['id'],
-                    "preview_image": v['image'],
-                    "download_url": files[0]['link']
-                })
-        return jsonify({"videos": suggestions, "keyword_used": search_query})
-    except Exception as e:
-        return jsonify({"videos": [], "error": str(e)})
+    project_options = "".join([f'<option value="{p[0]}">{p[1]}</option>' for p in projects])
+    return render_template_string(HTML_TEMPLATE, project_options=project_options)
 
-@app.route('/api/merge_video', methods=['POST'])
-def merge_video():
-    global app_state
-    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
-    
-    data = request.json
-    storyboard_data = data.get('storyboard', [])
-    voice = data.get('voice')
-    project_id = data.get('project_id')
+@app.route("/status", methods=["GET"])
+def status():
+    return jsonify(app_state)
 
-    if not storyboard_data or not project_id:
-        return jsonify({"error": "Invalid timeline parameters"}), 400
-
+@app.route("/generate_outline", methods=["POST"])
+def generate_outline():
+    if app_state["is_processing"]:
+        return jsonify({"status": "busy"})
+    topic = request.form.get("topic")
+    tone = request.form.get("tone", "Cinematic")
     app_state["is_processing"] = True
+    app_state["status_text"] = "Crafting Ultra-Detailed Book Outline..."
+    app_state["last_generated_audio"] = None
     app_state["last_generated_video"] = None
-    app_state["status_text"] = "Initializing automated sequence engine..."
+    
+    threading.Thread(target=run_outline_logic, args=(topic, tone)).start()
+    return jsonify({"status": "started"})
 
-    threading.Thread(target=run_video_generation_pipeline, args=(storyboard_data, voice, project_id), daemon=True).start()
-    return jsonify({"success": True})
-
-@app.route('/api/status', methods=['GET'])
-def get_status(): return jsonify(app_state)
-
-@app.route('/api/build_outline', methods=['POST'])
-def build_outline():
-    global app_state
-    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
-    data = request.json
-    topic, tone = data.get('topic', '').strip(), data.get('tone', 'Cinematic')
-    if not topic: return jsonify({"error": "Topic required"}), 400
+@app.route("/generate_content", methods=["POST"])
+def generate_content():
+    if app_state["is_processing"]:
+        return jsonify({"status": "busy"})
+    project_id = request.form.get("project_id")
+    chapter_title = request.form.get("chapter_title")
+    tone = request.form.get("tone", "Cinematic")
+    
     app_state["is_processing"] = True
-    app_state["status_text"] = "Structuring 8-Beat Chapters..."
-    threading.Thread(target=run_outline_logic, args=(topic, tone), daemon=True).start()
-    return jsonify({"success": True})
+    app_state["status_text"] = "Writing High-Fidelity Chapters..."
+    threading.Thread(target=run_content_logic, args=(project_id, chapter_title, tone)).start()
+    return jsonify({"status": "started"})
 
-@app.route('/api/write_chapter', methods=['POST'])
-def write_chapter():
-    global app_state
-    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
-    data = request.json
-    project_id, tone = data.get('project_id'), data.get('tone', 'Cinematic')
-    if not project_id: return jsonify({"error": "No project selected"}), 400
-    app_state["is_processing"] = True
-    app_state["status_text"] = "Starting sequential chapter generation..."
-    threading.Thread(target=run_chapter_logic, args=(project_id, tone), daemon=True).start()
-    return jsonify({"success": True})
-
-@app.route('/api/export_audio', methods=['POST'])
+@app.route("/export_audio", methods=["POST"])
 def export_audio():
-    global app_state
-    if app_state["is_processing"]: return jsonify({"error": "System busy"}), 400
-    data = request.json
-    text, voice, project_id, view_mode = data.get('text', '').strip(), data.get('voice'), data.get('project_id'), data.get('view_mode', 'outline')
-    if not text or not project_id: return jsonify({"error": "No content to convert"}), 400
+    if app_state["is_processing"]:
+        return jsonify({"status": "busy"})
+    text = request.form.get("text")
+    voice_name = request.form.get("voice")
+    project_id = request.form.get("project_id")
+    view_mode = request.form.get("view_mode")
+    
     app_state["is_processing"] = True
-    app_state["status_text"] = "Rendering High-Fidelity Audio..."
-    threading.Thread(target=run_tts_logic, args=(text, voice, project_id, view_mode), daemon=True).start()
-    return jsonify({"success": True})
+    app_state["status_text"] = "Synthesizing Clean Audio Track via ONNX..."
+    threading.Thread(target=run_tts_logic, args=(text, voice_name, project_id, view_mode)).start()
+    return jsonify({"status": "started"})
 
-@app.route('/download/docx/<int:project_id>')
-def download_docx(project_id):
+@app.route("/generate_video", methods=["POST"])
+def generate_video():
+    if app_state["is_processing"]:
+        return jsonify({"status": "busy"})
+    project_id = request.form.get("project_id")
+    chapter_number = request.form.get("chapter_number")
+    voice_name = request.form.get("voice")
+    
+    app_state["is_processing"] = True
+    app_state["status_text"] = "Starting Automated Video Pipeline..."
+    threading.Thread(target=run_video_generation_pipeline, args=(project_id, chapter_number, voice_name)).start()
+    return jsonify({"status": "started"})
+
+@app.route("/load_project", methods=["GET"])
+def load_project():
+    pid = request.args.get("id")
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT topic FROM project WHERE id=?", (project_id,))
-        topic = cur.fetchone()[0]
-        doc = Document()
-        doc.add_heading(topic, 0)
-        cur.execute("SELECT chapter_number, content FROM chapters WHERE project_id=? ORDER BY chapter_number", (project_id,))
-        for num, content in cur.fetchall():
-            doc.add_heading(f"Chapter {num}", level=1)
-            doc.add_paragraph(content)
-    name = f"{topic[:20].replace(' ', '_')}.docx"
-    path = os.path.join("static", name)
-    doc.save(path)
-    return send_file(path, as_attachment=True)
+        cur.execute("SELECT outline FROM project WHERE id=?", (pid,))
+        outline = cur.fetchone()
+        cur.execute("SELECT chapter_number, summary, content FROM chapters WHERE project_id=? ORDER BY chapter_number ASC", (pid,))
+        ch_rows = cur.fetchall()
+        
+    chapters = [{"number": r[0], "summary": r[1], "content": r[2]} for r in ch_rows]
+    return jsonify({"outline": outline[0] if outline else "", "chapters": chapters})
 
+@app.route("/static/<path:filename>")
+def serve_static(filename):
+    return send_file(os.path.join("static", filename))
+
+# --- Embedded Web Dashboard UI Template ---
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Narrative Memory Studio Pro (Kokoro Offline Edition)</title>
+    <title>Narrative Studio Pro (Lightweight ONNX Edition)</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
-        body { background-color: #050508; color: #f1f1f5; font-family: sans-serif; }
-        .container { max-width: 1000px; margin-top: 20px; }
-        .card { background-color: #0f1017; border: 1px solid #1a1c24; }
-        .header-title { color: #80b3ff; font-weight: bold; }
-        .form-control, .form-select { background-color: #0a0a0f; border: 1px solid #222530; color: #fff; }
-        .form-control:focus, .form-select:focus { background-color: #12121a; border-color: #444; color: #fff; }
-        .main-display { background-color: rgba(0,0,0,0.4); color: #f1f1f1; font-family: monospace; font-size: 14px; min-height: 350px; }
-        .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
-        .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
-        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; }
-        .video-preview-card.selected { border-color: #1a9966; transform: scale(1.03); }
+        body { background-color: #121212; color: #e0e0e0; font-family: 'Segoe UI', sans-serif; }
+        .card { background-color: #1e1e1e; border: 1px solid #333; color: #fff; }
+        .btn-primary { background-color: #0d6efd; border: none; }
+        .btn-primary:hover { background-color: #0b5ed7; }
+        textarea, select, input { background-color: #2b2b2b !important; color: #fff !important; border: 1px solid #444 !important; }
+        textarea:focus, select:focus, input:focus { border-color: #0d6efd !important; box-shadow: none !important; }
+        .status-banner { background-color: #2a2a40; border-left: 4px solid #0d6efd; padding: 12px; font-weight: bold; }
     </style>
 </head>
-<body>
-<div class="container pb-5">
-    <div class="text-center my-3"><h2 class="header-title">NARRATIVE MEMORY STUDIO PRO</h2></div>
-    
-    <div class="card p-3 mb-3">
-        <div class="row g-2">
-            <div class="col-md-9"><select id="projectSelector" class="form-select"><option value="">Select Story/Podcast</option>{% for p in projects %}<option value="{{ p[0] }}">{{ p[1][:40] }}</option>{% endfor %}</select></div>
-            <div class="col-md-3"><button class="btn btn-primary w-100" style="background-color: #336699;" id="btnNew">New</button></div>
+<body class="py-4">
+<div class="container">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2>🎙️ Narrative Studio Pro <span class="badge bg-success fs-6">ONNX Engine Active</span></h2>
+        <div class="d-flex align-items-center">
+            <select id="projectSelector" class="form-select form-select-sm me-2" style="width: 250px;">
+                <option value="">-- Select Active Script Project --</option>
+                {{ project_options|safe }}
+            </select>
+            <button id="btnLoadProject" class="btn btn-sm btn-outline-primary">Load</button>
         </div>
     </div>
 
-    <div class="card p-3 mb-3">
-        <div class="row g-2 mb-2">
-            <div class="col-md-8"><input type="text" id="topicInput" class="form-control" placeholder="Main Theme or Book Title..."></div>
-            <div class="col-md-4"><select id="toneSpinner" class="form-select"><option value="Cinematic">Cinematic</option><option value="Business">Business</option><option value="Academic">Academic</option></select></div>
-        </div>
-        <div class="row g-2 mb-2">
-            <div class="col-md-6"><button id="btnOutline" class="btn w-100 text-white" style="background-color: #6633cc;">1. Build 8-Beat Outline</button></div>
-            <div class="col-md-6"><button id="btnChapter" class="btn w-100 text-white" style="background-color: #1a9966;">2. Write Massive Chapter</button></div>
-        </div>
-        <div class="row g-2">
-            <div class="col-md-6"><select id="voiceSelector" class="form-select">{% for name in voice_map.keys() %}<option value="{{ name }}">{{ name }}</option>{% endfor %}</select></div>
-            <div class="col-md-6"><button id="btnTts" class="btn w-100 text-white fw-bold" style="background-color: #ff8000;">EXPORT AUDIO</button></div>
-        </div>
+    <div class="status-banner mb-4 d-flex justify-content-between align-items-center">
+        <span id="statusLabel">Status: Ready.</span>
+        <div id="mediaDownloadContainer"></div>
     </div>
 
-    <div class="card p-3 mb-2">
-        <div class="d-flex justify-content-between align-items-center mb-2">
-            <div class="btn-group">
-                <button id="btnViewOutline" class="btn btn-sm btn-outline-secondary text-white active">Outline View</button>
-                <button id="btnViewContent" class="btn btn-sm btn-outline-secondary text-white">Content View</button>
-                <button id="btnViewVideo" class="btn btn-sm btn-outline-info text-white">Video Production View</button>
+    <div class="row g-4">
+        <div class="col-md-4">
+            <div class="card p-3 mb-3">
+                <h5>1. Plan Production</h5>
+                <div class="mb-3">
+                    <label class="form-label text-muted small">Topic / Idea Context</label>
+                    <input type="text" id="inputTopic" class="form-control" placeholder="E.g., Quantum Computing Basics">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label text-muted small">Tone Style</label>
+                    <select id="selectTone" class="form-select">
+                        <option>Cinematic</option>
+                        <option>Professional</option>
+                        <option>Educational</option>
+                        <option>Suspenseful</option>
+                    </select>
+                </div>
+                <button id="btnCreateOutline" class="btn btn-primary w-100">Draft Project Strategy</button>
             </div>
-            <button id="btnDocx" class="btn btn-sm btn-secondary">Save DOCX</button>
-        </div>
-        
-        <div id="statusBar" class="status-bar mb-2">Ready.</div>
-        <div id="mediaDownloadContainer" class="mb-2"></div>
-        
-        <div id="standardTextContainer">
-            <textarea id="mainDisplay" class="form-control main-display"></textarea>
+
+            <div class="card p-3">
+                <h5>2. Voice Configuration</h5>
+                <div class="mb-3">
+                    <label class="form-label text-muted small">Select Studio Voice</label>
+                    <select id="selectVoice" class="form-select">
+                        <option>US - Female (Ava)</option>
+                        <option>US - Male (Andrew)</option>
+                        <option>UK - Female (Sonia)</option>
+                        <option>UK - Male (Ryan)</option>
+                        <option>AU - Female (Natasha)</option>
+                    </select>
+                </div>
+                <div class="d-flex gap-2">
+                    <button id="btnExportAudio" class="btn btn-warning w-50 text-dark font-weight-bold">Export Audio</button>
+                    <button id="btnGenerateVideo" class="btn btn-danger w-50">Render Video</button>
+                </div>
+            </div>
         </div>
 
-        <div id="videoStudioContainer" class="d-none">
-            <div class="d-flex justify-content-between my-2">
-                <h5>Paragraph Scene Selector</h5>
-                <button id="btnRenderVideo" class="btn btn-success fw-bold">Merge Audio & Video to MP4</button>
+        <div class="col-md-8">
+            <div class="card p-3 h-100 d-flex flex-column">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h5 id="editorWorkspaceTitle">Project Asset Editor</h5>
+                    <div class="btn-group btn-group-sm">
+                        <button id="btnViewOutline" class="btn btn-outline-secondary active">Structure Outline</button>
+                        <button id="btnViewContent" class="btn btn-outline-secondary">Script/Chapter View</button>
+                    </div>
+                </div>
+                <div class="flex-grow-1">
+                    <textarea id="mainWorkspaceTextArea" class="form-control h-100 w-100" style="min-height: 400px;" placeholder="Outline or content details will populate here..."></textarea>
+                </div>
+                <div id="chapterGenerationBar" class="mt-3 d-none">
+                    <div class="input-group">
+                        <input type="text" id="inputChapterTitle" class="form-control form-control-sm" placeholder="Enter Chapter Title / Subheading Topic">
+                        <button id="btnGenerateChapterContent" class="btn btn-sm btn-success">Draft Full Narrative Segment</button>
+                    </div>
+                </div>
+                <div id="chapterNavigationTrack" class="mt-2 d-none">
+                    <label class="form-label text-muted small me-2">Compiled Chapters:</label>
+                    <div id="chapterBadgeContainer" class="d-inline-flex gap-1 flex-wrap"></div>
+                </div>
             </div>
-            <div id="storyboardTrack"></div>
         </div>
     </div>
 </div>
 
 <script>
     let currentProjectId = null;
-    let currentViewMode = 'outline';
-    let isProcessing = false;
-    let localParagraphs = [];
+    let currentViewMode = 'outline'; 
+    let cachedProjectData = { outline: "", chapters: [] };
+    let selectedChapterIdx = null;
 
-    document.addEventListener('DOMContentLoaded', () => {
-        document.getElementById('btnViewOutline').addEventListener('click', () => setViewMode('outline'));
-        document.getElementById('btnViewContent').addEventListener('click', () => setViewMode('content'));
-        document.getElementById('btnViewVideo').addEventListener('click', () => setViewMode('video'));
+    document.getElementById('btnCreateOutline').addEventListener('click', () => {
+        let formData = new FormData();
+        formData.append('topic', document.getElementById('inputTopic').value);
+        formData.append('tone', document.getElementById('selectTone').value);
+        fetch('/generate_outline', { method: 'POST', body: formData });
+        setTimeout(pollStatus, 1000);
+    });
 
-        document.getElementById('btnNew').addEventListener('click', clearForNew);
-        document.getElementById('btnOutline').addEventListener('click', buildOutline);
-        document.getElementById('btnChapter').addEventListener('click', writeChapter);
-        document.getElementById('btnTts').addEventListener('click', exportAudio);
-        document.getElementById('btnDocx').addEventListener('click', exportDocx);
-        document.getElementById('btnRenderVideo').addEventListener('click', compileFinalVideo);
-
-        document.getElementById('projectSelector').addEventListener('change', loadProject);
+    document.getElementById('btnLoadProject').addEventListener('click', () => {
+        currentProjectId = document.getElementById('projectSelector').value;
+        if(currentProjectId) loadProject();
     });
 
     function loadProject() {
-        const selector = document.getElementById('projectSelector');
-        currentProjectId = selector.value;
-        if(!currentProjectId) return;
-        
-        fetch(`/api/get_project?id=${currentProjectId}&view_mode=${currentViewMode}`)
+        fetch(`/load_project?id=${currentProjectId}`)
             .then(res => res.json())
             .then(data => {
-                document.getElementById('topicInput').value = data.topic;
-                document.getElementById('mainDisplay').value = data.content;
-                
-                if(currentViewMode === 'video') {
-                    buildStoryboardTrack(data.content);
-                }
+                cachedProjectData = data;
+                renderEditorView();
             });
     }
 
-    function clearForNew() {
-        currentProjectId = null;
-        document.getElementById('projectSelector').value = "";
-        document.getElementById('topicInput').value = "";
-        document.getElementById('mainDisplay').value = "";
-        document.getElementById('statusBar').innerText = "Ready for new project.";
-        document.getElementById('mediaDownloadContainer').innerHTML = "";
-    }
-
-    function setViewMode(mode) {
-        currentViewMode = mode;
-        document.getElementById('btnViewOutline').classList.toggle('active', mode === 'outline');
-        document.getElementById('btnViewContent').classList.toggle('active', mode === 'content');
-        document.getElementById('btnViewVideo').classList.toggle('active', mode === 'video');
+    function renderEditorView() {
+        const workspace = document.getElementById('mainWorkspaceTextArea');
+        const contentToggle = document.getElementById('chapterGenerationBar');
+        const navTrack = document.getElementById('chapterNavigationTrack');
         
-        if (mode === 'video') {
-            document.getElementById('standardTextContainer').classList.add('d-none');
-            document.getElementById('videoStudioContainer').classList.remove('d-none');
-            currentViewMode = 'content'; 
-            loadProject();
-            currentViewMode = 'video';
+        if (currentViewMode === 'outline') {
+            workspace.value = cachedProjectData.outline;
+            contentToggle.classList.remove('d-none');
+            navTrack.classList.add('d-none');
         } else {
-            document.getElementById('standardTextContainer').classList.remove('d-none');
-            document.getElementById('videoStudioContainer').classList.add('d-none');
-            loadProject();
-        }
-    }
-
-    function buildStoryboardTrack(rawText) {
-        const track = document.getElementById('storyboardTrack');
-        track.innerHTML = "";
-        
-        localParagraphs = rawText.split('\\n\\n')
-            .map(p => p.trim())
-            .filter(p => p.length > 10 && !p.startsWith('---'));
-
-        if(localParagraphs.length === 0) {
-            track.innerHTML = "<div class='text-muted p-3 text-center'>Write a chapter under Content View to generate text segments.</div>";
-            return;
-        }
-
-        localParagraphs.forEach((para, index) => {
-            const block = document.createElement('div');
-            block.className = "paragraph-block";
-            block.innerHTML = `
-                <p class="mb-2 text-light"><strong>Scene ${index+1}:</strong> ${para}</p>
-                <button class="btn btn-sm btn-outline-warning mb-2 fetch-video-btn" data-scene-index="${index}">Suggest Relevant Videos</button>
-                <div id="suggestions_${index}" class="row g-2 my-1"></div>
-            `;
-            track.appendChild(block);
-        });
-
-        document.addEventListener('click', (e) => {
-            if (e.target.classList.contains('fetch-video-btn')) {
-                const index = parseInt(e.target.dataset.sceneIndex);
-                fetchVideoSuggestions(index, e.target);
-            }
-            if (e.target.classList.contains('video-preview-card')) {
-                const sceneIndex = parseInt(e.target.closest('div[id^="suggestions_"]').id.split('_')[1]);
-                selectVideoClip(sceneIndex, e.target);
-            }
-        });
-    }
-
-    function fetchVideoSuggestions(index, buttonEl) {
-        buttonEl.disabled = true;
-        buttonEl.innerText = "Searching Pexels...";
-        const paraText = localParagraphs[index];
-        const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
-
-        fetch('/api/suggest_videos', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ text: paraText })
-        })
-        .then(res => res.json())
-        .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
-            container.innerHTML = "";
-            if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
-                return;
-            }
-            data.videos.forEach(vid => {
-                const col = document.createElement('div');
-                col.className = "col-3";
-                col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
-                        <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
-                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
-                    </div>
-                `;
-                container.appendChild(col);
+            contentToggle.classList.add('d-none');
+            navTrack.classList.remove('d-none');
+            
+            let badges = "";
+            cachedProjectData.chapters.forEach((ch, idx) => {
+                badges += `<button class="btn btn-sm ${selectedChapterIdx === idx ? 'btn-light':'btn-outline-light'}" onclick="selectChapter(${idx})">Ch ${ch.number}</button>`;
             });
-        });
-    }
-
-    function selectVideoClip(sceneIndex, element) {
-        const parent = document.getElementById(`suggestions_${sceneIndex}`);
-        parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
-        element.classList.add('selected');
-        element.setAttribute('data-selected-scene', 'true');
-    }
-
-    function compileFinalVideo() {
-        if(!currentProjectId) return alert("Select a project first!");
-        
-        const storyboardArray = [];
-        const blocks = document.querySelectorAll('.paragraph-block');
-        
-        for(let i=0; i<blocks.length; i++) {
-            const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
-            if(!selectedClip) {
-                alert(`Please select a video preview clip for Scene ${i+1} before merging.`);
-                return;
+            document.getElementById('chapterBadgeContainer').innerHTML = badges || "<span class='text-muted small'>No structural chapters written yet.</span>";
+            
+            if (selectedChapterIdx !== null && cachedProjectData.chapters[selectedChapterIdx]) {
+                workspace.value = cachedProjectData.chapters[selectedChapterIdx].content;
+            } else {
+                workspace.value = "Select a structural segment above to read/edit text.";
             }
-            storyboardArray.push({
-                text: localParagraphs[i],
-                video_url: selectedClip.getAttribute('data-url')
-            });
         }
-
-        const voice = document.getElementById('voiceSelector').value;
-        
-        fetch('/api/merge_video', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ storyboard: storyboardArray, voice: voice, project_id: currentProjectId })
-        }).then(() => pollStatus());
     }
 
-    function buildOutline() {
-        const topic = document.getElementById('topicInput').value;
-        const tone = document.getElementById('toneSpinner').value;
-        fetch('/api/build_outline', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ topic, tone })
-        }).then(() => pollStatus());
-    }
+    window.selectChapter = function(idx) {
+        selectedChapterIdx = idx;
+        renderEditorView();
+    };
 
-    function writeChapter() {
-        if(!currentProjectId) return alert("Select or generate a project first!");
-        const tone = document.getElementById('toneSpinner').value;
-        fetch('/api/write_chapter', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ project_id: currentProjectId, tone })
-        }).then(() => pollStatus());
-    }
+    document.getElementById('btnViewOutline').addEventListener('click', () => { currentViewMode = 'outline'; renderEditorView(); });
+    document.getElementById('btnViewContent').addEventListener('click', () => { currentViewMode = 'content'; renderEditorView(); });
 
-    function exportAudio() {
-        if(!currentProjectId) return alert("No active project loaded!");
-        const text = document.getElementById('mainDisplay').value;
-        const voice = document.getElementById('voiceSelector').value;
-        fetch('/api/export_audio', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ text, voice, project_id: currentProjectId, view_mode: currentViewMode })
-        }).then(() => pollStatus());
-    }
+    document.getElementById('btnGenerateChapterContent').addEventListener('click', () => {
+        if(!currentProjectId) return alert("Please select or build a runtime project first.");
+        let formData = new FormData();
+        formData.append('project_id', currentProjectId);
+        formData.append('chapter_title', document.getElementById('inputChapterTitle').value);
+        formData.append('tone', document.getElementById('selectTone').value);
+        fetch('/generate_content', { method: 'POST', body: formData });
+        setTimeout(pollStatus, 1000);
+    });
 
-    function exportDocx() {
-        if(!currentProjectId) return alert("No project loaded!");
-        window.location.href = `/download/docx/${currentProjectId}`;
-    }
+    document.getElementById('btnExportAudio').addEventListener('click', () => {
+        let formData = new FormData();
+        formData.append('text', document.getElementById('mainWorkspaceTextArea').value);
+        formData.append('voice', document.getElementById('selectVoice').value);
+        formData.append('project_id', currentProjectId || "0");
+        formData.append('view_mode', currentViewMode);
+        fetch('/export_audio', { method: 'POST', body: formData });
+        setTimeout(pollStatus, 1000);
+    });
+
+    document.getElementById('btnGenerateVideo').addEventListener('click', () => {
+        if(currentViewMode !== 'content' || selectedChapterIdx === null) return alert("Switch to Chapter View and select a generated segment to run video pipelines.");
+        let formData = new FormData();
+        formData.append('project_id', currentProjectId);
+        formData.append('chapter_number', cachedProjectData.chapters[selectedChapterIdx].number);
+        formData.append('voice', document.getElementById('selectVoice').value);
+        fetch('/generate_video', { method: 'POST', body: formData });
+        setTimeout(pollStatus, 1000);
+    });
 
     function pollStatus() {
-        fetch('/api/status')
+        fetch('/status')
             .then(res => res.json())
             .then(state => {
-                isProcessing = state.is_processing;
-                document.getElementById('statusBar').innerText = state.status_text;
-                
-                document.getElementById('btnOutline').disabled = isProcessing;
-                document.getElementById('btnChapter').disabled = isProcessing;
-                document.getElementById('btnTts').disabled = isProcessing;
-                document.getElementById('btnRenderVideo').disabled = isProcessing;
-                
-                if (state.current_project_id && currentProjectId !== state.current_project_id) {
-                    currentProjectId = state.current_project_id;
-                    refreshProjectDropdown();
-                }
-                
+                document.getElementById('statusLabel').innerText = "Status: " + state.status_text;
                 let downloadHtml = "";
                 if (state.last_generated_audio) {
                     downloadHtml += `<a href="/${state.last_generated_audio}" class="btn btn-sm btn-success text-white me-2" download>⬇ Download WAV Audio</a>`;
@@ -749,23 +549,11 @@ HTML_TEMPLATE = """
                 }
                 document.getElementById('mediaDownloadContainer').innerHTML = downloadHtml;
 
-                if (isProcessing) {
-                    setTimeout(pollStatus, 1500);
+                if (state.is_processing) {
+                    setTimeout(pollStatus, 2000);
                 } else {
-                    if(currentProjectId && currentViewMode !== 'video') loadProject();
+                    if (currentProjectId) loadProject();
                 }
-            });
-    }
-
-    function refreshProjectDropdown() {
-        fetch('/')
-            .then(res => res.text())
-            .then(html => {
-                const parser = new DOMParser();
-                const doc = parser.parseFromString(html, 'text/html');
-                const newSelect = doc.getElementById('projectSelector');
-                document.getElementById('projectSelector').innerHTML = newSelect.innerHTML;
-                document.getElementById('projectSelector').value = currentProjectId;
             });
     }
 </script>
