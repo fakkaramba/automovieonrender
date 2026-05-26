@@ -6,7 +6,7 @@ import asyncio
 import edge_tts
 import re
 import shutil
-from Flask import Flask, render_template_string, request, jsonify, send_file
+from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
 
