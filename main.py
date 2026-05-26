@@ -8,7 +8,7 @@ import re
 import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -177,6 +177,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     video_clips = []
     final_timeline = None
     temp_dir = f"static/temp/project_{project_id}"
+    last_runtime_exception = "No items processed"
     
     try:
         os.makedirs(temp_dir, exist_ok=True)
@@ -207,11 +208,14 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     for chunk in v_res.iter_content(chunk_size=1024*1024):
                         if chunk: f.write(chunk)
 
-                # 3. Load Into MoviePy Safely (Parameters validated)
+                # 3. Load Into MoviePy Safely
                 audio_clip = AudioFileClip(audio_path)
                 video_clip = VideoFileClip(video_path)
 
-                # Track temporal limits to avoid memory leaks
+                # Check temporal limits to prevent division by zero or negative durations
+                if video_clip.duration is None or video_clip.duration <= 0:
+                    raise ValueError(f"Downloaded video container has invalid duration metadata.")
+
                 min_dur = min(video_clip.duration, audio_clip.duration)
                 video_clip = video_clip.subclip(0, min_dur)
                 audio_clip = audio_clip.subclip(0, min_dur)
@@ -221,7 +225,8 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 valid_scenes += 1
                 
             except Exception as e:
-                print(f"Skipped scene {idx + 1} processing runtime error: {str(e)}")
+                last_runtime_exception = f"Scene {idx + 1} processing failed: {str(e)}"
+                print(last_runtime_exception)
                 continue
 
         if video_clips and valid_scenes > 0:
@@ -244,7 +249,8 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             app_state["status_text"] = f"Video Production Complete: {output_filename}"
             app_state["last_generated_video"] = output_filename
         else:
-            app_state["status_text"] = "Pipeline Error: No scene clips could be safely compiled."
+            # Patched: Surfaces the detailed internal exception directly to the UI panel status bar
+            app_state["status_text"] = f"Pipeline Error: {last_runtime_exception}"
 
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
@@ -312,7 +318,6 @@ def suggest_videos():
         if OPENROUTER_API_KEY:
             try:
                 kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
-                # Aggressive 3-second limit to completely protect synchronous HTTP stream stability
                 ai_res = call_api(kw_prompt, timeout=3).strip().replace('"', '')
                 if ai_res and "error" not in ai_res.lower() and len(ai_res) < 50:
                     search_query = ai_res
@@ -332,7 +337,14 @@ def suggest_videos():
         res = res_obj.json()
         suggestions = []
         for v in res.get('videos', []):
-            files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
+            # Patched: Filter explicitly for real mp4 container links to avoid adaptive m3u8 playlists
+            all_files = v.get('video_files', [])
+            mp4_files = [f for f in all_files if f.get('file_type') == 'video/mp4' or '.mp4' in str(f.get('link')).lower()]
+            
+            # Fall back to base array if mp4 filter produces zero results
+            target_list = mp4_files if mp4_files else all_files
+            files = sorted(target_list, key=lambda x: x.get('width', 0))
+            
             if files:
                 suggestions.append({
                     "id": v['id'],
@@ -754,7 +766,7 @@ HTML_TEMPLATE = """
                 }
             })
             .catch(err => {
-                print("Failsafe Poller Caught Disconnect: ", err);
+                console.log("Failsafe Poller Caught Disconnect: ", err);
                 document.getElementById('statusBar').innerHTML = "<span class='text-danger'>⚠️ Connection timeout or capacity boundary exceeded. Checking cloud logs...</span>";
                 document.getElementById('btnOutline').disabled = false;
                 document.getElementById('btnChapter').disabled = false;
