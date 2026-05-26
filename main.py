@@ -8,7 +8,7 @@ import re
 import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -211,7 +211,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 valid_scenes += 1
                 
             except Exception as e:
-                print(f"Skipped scene {idx + 1} due to footprint safety safety: {str(e)}")
+                print(f"Skipped scene {idx + 1} due to footprint safety: {str(e)}")
                 continue
 
         if video_clips and valid_scenes > 0:
@@ -287,21 +287,34 @@ def get_project():
 
 @app.route('/api/suggest_videos', methods=['POST'])
 def suggest_videos():
-    if PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
-        return jsonify({"error": "Pexels API Key missing from app.py"}), 400
-        
-    data = request.json
-    paragraph = data.get('text', '').strip()
-    if not paragraph: return jsonify({"videos": []})
-
-    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
-    search_query = call_api(kw_prompt).strip().replace('"', '')
-
-    headers = {"Authorization": PEXELS_API_KEY}
-    url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
-    
     try:
-        res = requests.get(url, headers=headers, timeout=10).json()
+        data = request.json or {}
+        paragraph = data.get('text', '').strip()
+        if not paragraph: 
+            return jsonify({"videos": [], "keyword_used": ""})
+
+        # Safeguarded AI extraction block
+        search_query = "cinematic landscape"
+        if OPENROUTER_API_KEY:
+            try:
+                kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
+                ai_res = call_api(kw_prompt).strip().replace('"', '')
+                if ai_res and "error" not in ai_res.lower() and len(ai_res) < 60:
+                    search_query = ai_res
+            except Exception as ai_err:
+                print(f"OpenRouter Extraction Intercepted: {ai_err}")
+
+        if not PEXELS_API_KEY or "YOUR_PEXELS" in PEXELS_API_KEY:
+            return jsonify({"videos": [], "keyword_used": search_query, "error": "Pexels key unconfigured."}), 400
+
+        headers = {"Authorization": PEXELS_API_KEY}
+        url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
+        
+        res_obj = requests.get(url, headers=headers, timeout=10)
+        if res_obj.status_code != 200:
+            return jsonify({"videos": [], "keyword_used": search_query, "error": f"Pexels API status code: {res_obj.status_code}"}), 400
+            
+        res = res_obj.json()
         suggestions = []
         for v in res.get('videos', []):
             files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
@@ -313,7 +326,8 @@ def suggest_videos():
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
-        return jsonify({"videos": [], "error": str(e)})
+        print(f"Global suggest_videos Intercepted: {str(e)}")
+        return jsonify({"videos": [], "error": f"Internal crash: {str(e)}"}), 500
 
 @app.route('/api/merge_video', methods=['POST'])
 def merge_video():
@@ -409,7 +423,7 @@ HTML_TEMPLATE = """
         .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
         .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
         .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; }
-        .video-preview-card.selected { border-color: #1a9966; transform: scale(1.03); }
+        .video-preview-card.selected { border-color: #1a9966; transform: scale(1.03); background-color: #16241e; }
     </style>
 </head>
 <body>
@@ -555,14 +569,20 @@ HTML_TEMPLATE = """
             track.appendChild(block);
         });
 
+        // Fixed element delegation to handle deep inner card clicks cleanly
         document.addEventListener('click', (e) => {
             if (e.target.classList.contains('fetch-video-btn')) {
                 const index = parseInt(e.target.dataset.sceneIndex);
                 fetchVideoSuggestions(index, e.target);
             }
-            if (e.target.classList.contains('video-preview-card')) {
-                const sceneIndex = parseInt(e.target.closest('div[id^="suggestions_"]').id.split('_')[1]);
-                selectVideoClip(sceneIndex, e.target);
+            
+            const previewCard = e.target.closest('.video-preview-card');
+            if (previewCard) {
+                const suggestionsContainer = previewCard.closest('div[id^="suggestions_"]');
+                if (suggestionsContainer) {
+                    const sceneIndex = parseInt(suggestionsContainer.id.split('_')[1]);
+                    selectVideoClip(sceneIndex, previewCard);
+                }
             }
         });
     }
@@ -579,12 +599,25 @@ HTML_TEMPLATE = """
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({ text: paraText })
         })
-        .then(res => res.json())
+        .then(res => {
+            if (!res.ok) {
+                return res.text().then(text => { 
+                    throw new Error(text.includes('<!doctype') ? `Server Intercept Context HTML Error (${res.status})` : text); 
+                });
+            }
+            return res.json();
+        })
         .then(data => {
             buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
+            if(data.error) {
+                container.innerHTML = `<div class='text-danger small px-2'>Error encountered: ${data.error}</div>`;
+                buttonEl.disabled = false;
+                return;
+            }
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
+                container.innerHTML = "<div class='text-muted small px-2'>No tracking assets discovered for this segment profile.</div>";
+                buttonEl.disabled = false;
                 return;
             }
             data.videos.forEach(vid => {
@@ -592,13 +625,18 @@ HTML_TEMPLATE = """
                 col.className = "col-3";
                 col.innerHTML = `
                     <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;" draggable="false">
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
-                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
+                        <div class="p-1"><span class="small text-muted text-uppercase" style="font-size:10px;">Select Clip</span></div>
                     </div>
                 `;
                 container.appendChild(col);
             });
+        })
+        .catch(err => {
+            buttonEl.disabled = false;
+            buttonEl.innerText = "Retry Asset Query";
+            container.innerHTML = `<div class='text-danger small px-2'>Network error: ${err.message}</div>`;
         });
     }
 
@@ -606,7 +644,6 @@ HTML_TEMPLATE = """
         const parent = document.getElementById(`suggestions_${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
-        element.setAttribute('data-selected-scene', 'true');
     }
 
     function compileFinalVideo() {
@@ -675,9 +712,7 @@ HTML_TEMPLATE = """
     function pollStatus() {
         fetch('/api/status')
             .then(res => {
-                if (!res.ok) {
-                    throw new Error(`Server status returned ${res.status}`);
-                }
+                if (!res.ok) throw new Error(`Status check returned ${res.status}`);
                 return res.json();
             })
             .then(state => {
@@ -711,7 +746,7 @@ HTML_TEMPLATE = """
             })
             .catch(err => {
                 console.log("Failsafe Poller Caught Disconnect: ", err);
-                document.getElementById('statusBar').innerHTML = "<span class='text-danger'>⚠️ Server memory limit exceeded. Processing stopped. Try fewer or shorter scenes.</span>";
+                document.getElementById('statusBar').innerHTML = "<span class='text-danger'>⚠️ Connection timeout or capacity boundary exceeded. Checking cloud logs...</span>";
                 document.getElementById('btnOutline').disabled = false;
                 document.getElementById('btnChapter').disabled = false;
                 document.getElementById('btnTts').disabled = false;
