@@ -6,6 +6,7 @@ import asyncio
 import edge_tts
 import re
 import shutil
+import gc  # <--- CRITICAL: Import garbage collection tools
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
 from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
@@ -212,11 +213,10 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 audio_clip = AudioFileClip(audio_path)
                 video_clip = VideoFileClip(video_path)
 
-                # Check temporal limits to prevent division by zero or negative durations
                 if video_clip.duration is None or video_clip.duration <= 0:
-                    raise ValueError(f"Downloaded video container has invalid duration metadata.")
+                    raise ValueError("Downloaded video container has invalid duration metadata.")
 
-                # Cross-version safe trimming logic
+                # 4. Handle Cross-Version Trimming
                 min_dur = min(video_clip.duration, audio_clip.duration)
                 if hasattr(video_clip, "subclipped"):
                     video_clip = video_clip.subclipped(0, min_dur)
@@ -225,9 +225,24 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     video_clip = video_clip.subclip(0, min_dur)
                     audio_clip = audio_clip.subclip(0, min_dur)
 
-                video_clip = video_clip.with_audio(audio_clip)
+                # 5. Handle Cross-Version Audio Attachment
+                if hasattr(video_clip, "with_audio"):
+                    video_clip = video_clip.with_audio(audio_clip)
+                else:
+                    video_clip = video_clip.set_audio(audio_clip)
+
+                # 6. CRITICAL RAM FIX: Standardize resolution layout down to 720p
+                # This prevents MoviePy from inflating a massive virtual frame buffer
+                if hasattr(video_clip, "resized"):
+                    video_clip = video_clip.resized(width=1280, height=720)
+                elif hasattr(video_clip, "resize"):
+                    video_clip = video_clip.resize(newsize=(1280, 720))
+
                 video_clips.append(video_clip)
                 valid_scenes += 1
+                
+                # Free RAM instantly after parsing this loop iteration
+                gc.collect()
                 
             except Exception as e:
                 last_runtime_exception = f"Scene {idx + 1} processing failed: {str(e)}"
@@ -235,8 +250,10 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 continue
 
         if video_clips and valid_scenes > 0:
-            app_state["status_text"] = "Compiling scenes into timeline matrix..."
-            final_timeline = concatenate_videoclips(video_clips, method="compose")
+            app_state["status_text"] = "Compiling scenes into optimized timeline layout..."
+            
+            # Using method="chain" if resolutions match saves massive rendering overhead vs "compose"
+            final_timeline = concatenate_videoclips(video_clips, method="chain")
             output_filename = f"static/Rendered_Project_{project_id}.mp4"
             
             app_state["status_text"] = "Rendering stream to safe MP4 container..."
@@ -254,12 +271,12 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             app_state["status_text"] = f"Video Production Complete: {output_filename}"
             app_state["last_generated_video"] = output_filename
         else:
-            # Patched: Surfaces the detailed internal exception directly to the UI panel status bar
             app_state["status_text"] = f"Pipeline Error: {last_runtime_exception}"
 
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
+        # Strict memory purge sequences
         if final_timeline:
             try: final_timeline.close()
             except: pass
@@ -272,6 +289,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
         except: pass
             
+        gc.collect() # Ultimate memory flush
         app_state["is_processing"] = False
 
 # --- Web Endpoints ---
