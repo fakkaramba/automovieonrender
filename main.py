@@ -225,7 +225,7 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     video_clip = video_clip.subclip(0, min_dur)
                     audio_clip = audio_clip.subclip(0, min_dur)
 
-                video_clip = video_clip.set_audio(audio_clip)
+                video_clip = video_clip.with_audio(audio_clip)
                 video_clips.append(video_clip)
                 valid_scenes += 1
                 
