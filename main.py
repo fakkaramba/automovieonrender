@@ -217,13 +217,13 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     raise ValueError(f"Downloaded video container has invalid duration metadata.")
 
                 # Cross-version safe trimming logic
-min_dur = min(video_clip.duration, audio_clip.duration)
-if hasattr(video_clip, "subclipped"):
-    video_clip = video_clip.subclipped(0, min_dur)
-    audio_clip = audio_clip.subclipped(0, min_dur)
-else:
-    video_clip = video_clip.subclip(0, min_dur)
-    audio_clip = audio_clip.subclip(0, min_dur)
+                min_dur = min(video_clip.duration, audio_clip.duration)
+                if hasattr(video_clip, "subclipped"):
+                    video_clip = video_clip.subclipped(0, min_dur)
+                    audio_clip = audio_clip.subclipped(0, min_dur)
+                else:
+                    video_clip = video_clip.subclip(0, min_dur)
+                    audio_clip = audio_clip.subclip(0, min_dur)
 
                 video_clip = video_clip.set_audio(audio_clip)
                 video_clips.append(video_clip)
