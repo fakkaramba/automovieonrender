@@ -176,10 +176,9 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 video_url = item.get('video_url')
 
                 if not paragraph_text or not video_url:
-                    app_state["status_text"] = f"Skipping scene {idx + 1} - missing data"
                     continue
 
-                app_state["status_text"] = f"Processing video pipeline scene {idx + 1}/{len(storyboard_data)}..."
+                app_state["status_text"] = f"Processing scene {idx + 1}/{len(storyboard_data)}..."
 
                 # 1. Generate Voiceover Audio Chunk
                 audio_path = f"{temp_dir}/audio_{idx}.mp3"
@@ -189,80 +188,70 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
                 # 2. Download Selected Video Asset
                 video_path = f"{temp_dir}/video_{idx}.mp4"
-                try:
-                    v_res = requests.get(video_url, stream=True, timeout=30)
-                    v_res.raise_for_status()
-                    with open(video_path, 'wb') as f:
-                        for chunk in v_res.iter_content(chunk_size=1024*1024):
-                            if chunk: 
-                                f.write(chunk)
-                except requests.RequestException as e:
-                    app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
-                    continue
+                v_res = requests.get(video_url, stream=True, timeout=30)
+                v_res.raise_for_status()
+                with open(video_path, 'wb') as f:
+                    for chunk in v_res.iter_content(chunk_size=1024*1024):
+                        if chunk: f.write(chunk)
 
-                # 3. Use MoviePy to Fit & Merge Audio with Video
-                try:
-                    audio_clip = AudioFileClip(audio_path)
-                    video_clip = VideoFileClip(video_path)
+                # 3. Use MoviePy with Strict Memory Safety Rules
+                audio_clip = AudioFileClip(audio_path)
+                
+                # target_resolution forces MoviePy to load the video at a low footprint
+                video_clip = VideoFileClip(video_path, target_resolution=(360, 640))
 
-                    # Ensure video duration matches audio
-                    if video_clip.duration < audio_clip.duration:
-                        video_clip = video_clip.speedx(audio_clip.duration / video_clip.duration)
-                    else:
-                        video_clip = video_clip.subclip(0, min(audio_clip.duration, video_clip.duration))
+                # Match durations safely without using RAM-heavy speedx transformations
+                if video_clip.duration > audio_clip.duration:
+                    video_clip = video_clip.subclip(0, audio_clip.duration)
+                else:
+                    audio_clip = audio_clip.subclip(0, video_clip.duration)
 
-                    video_clip = video_clip.set_audio(audio_clip)
-                    video_clips.append(video_clip)
-                    valid_scenes += 1
-                except Exception as e:
-                    app_state["status_text"] = f"Error processing scene {idx + 1}: {str(e)}"
-                    continue
-                    
+                video_clip = video_clip.set_audio(audio_clip)
+                video_clips.append(video_clip)
+                valid_scenes += 1
+                
             except Exception as e:
-                app_state["status_text"] = f"Scene {idx + 1} processing error: {str(e)}"
+                print(f"Skipped scene {idx + 1} due to resource error: {str(e)}")
                 continue
 
         if video_clips and valid_scenes > 0:
-            try:
-                app_state["status_text"] = f"Compiling {valid_scenes} scenes into final video..."
-                final_timeline = concatenate_videoclips(video_clips, method="compose")
-                output_filename = f"static/Rendered_Project_{project_id}.mp4"
-                
-                app_state["status_text"] = "Rendering MP4 file (this may take a few minutes)..."
-                final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
-                
-                app_state["status_text"] = f"Video Production Complete: {output_filename}"
-                app_state["last_generated_video"] = output_filename
-            except Exception as e:
-                app_state["status_text"] = f"Video rendering failed: {str(e)}"
+            app_state["status_text"] = "Compiling scenes into low-footprint timeline..."
+            final_timeline = concatenate_videoclips(video_clips, method="compose")
+            output_filename = f"static/Rendered_Project_{project_id}.mp4"
+            
+            app_state["status_text"] = "Rendering stream to MP4 container..."
+            
+            # Optimized encoding parameters explicitly designed for restricted cloud instances
+            final_timeline.write_videofile(
+                output_filename, 
+                fps=15, 
+                codec="libx264", 
+                audio_codec="aac", 
+                preset="ultrafast", 
+                threads=1, 
+                logger=None
+            )
+            
+            app_state["status_text"] = f"Video Production Complete: {output_filename}"
+            app_state["last_generated_video"] = output_filename
         else:
-            app_state["status_text"] = f"Pipeline Error: Only {valid_scenes} valid scene(s) processed."
+            app_state["status_text"] = "Pipeline Error: No clips were safely compiled."
 
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
+        # Force-release all held hardware and memory locks
+        if final_timeline:
+            try: final_timeline.close()
+            except: pass
+        for clip in video_clips:
+            try:
+                if clip.audio: clip.audio.close()
+                clip.close()
+            except: pass
         try:
-            if final_timeline:
-                try: 
-                    final_timeline.close()
-                except: 
-                    pass
-            
-            for clip in video_clips:
-                try:
-                    if clip.audio:
-                        clip.audio.close()
-                    clip.close()
-                except:
-                    pass
-            
-            if os.path.exists(temp_dir):
-                try:
-                    shutil.rmtree(temp_dir)
-                except:
-                    pass
-        except:
-            pass
+            if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
+        except: pass
             
         app_state["is_processing"] = False
 
