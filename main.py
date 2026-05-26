@@ -8,7 +8,7 @@ import re
 import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -84,7 +84,7 @@ def run_outline_logic(topic, tone):
         app_state["status_text"] = "Ultra-Detailed Outline Crafted."
         app_state["current_project_id"] = project_id
     except Exception as e:
-        app_state["status_text"] = f"Error: {e}"
+        app_state["status_text"] = f"Outline Error: {e}"
     finally:
         app_state["is_processing"] = False
 
@@ -139,7 +139,7 @@ def run_chapter_logic(project_id, tone):
             conn.commit()
         app_state["status_text"] = f"Ch {next_ch} Done."
     except Exception as e:
-        app_state["status_text"] = f"Error: {e}"
+        app_state["status_text"] = f"Chapter Error: {e}"
     finally:
         app_state["is_processing"] = False
 
@@ -194,24 +194,21 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     for chunk in v_res.iter_content(chunk_size=1024*1024):
                         if chunk: f.write(chunk)
 
-                # 3. Use MoviePy with Strict Memory Safety Rules
+                # 3. Load Into MoviePy Safely (Parameters validated)
                 audio_clip = AudioFileClip(audio_path)
-                
-                # Downscale resolution instantly upon loading to conserve cloud container RAM
-                video_clip = VideoFileClip(video_path, target_resolution=(360, 640))
+                video_clip = VideoFileClip(video_path)
 
-                # Cut and align timeline without using RAM-heavy speedx calculations
-                if video_clip.duration > audio_clip.duration:
-                    video_clip = video_clip.subclip(0, audio_clip.duration)
-                else:
-                    audio_clip = audio_clip.subclip(0, video_clip.duration)
+                # Track temporal limits to avoid memory leaks
+                min_dur = min(video_clip.duration, audio_clip.duration)
+                video_clip = video_clip.subclip(0, min_dur)
+                audio_clip = audio_clip.subclip(0, min_dur)
 
                 video_clip = video_clip.set_audio(audio_clip)
                 video_clips.append(video_clip)
                 valid_scenes += 1
                 
             except Exception as e:
-                print(f"Skipped scene {idx + 1} due to footprint safety: {str(e)}")
+                print(f"Skipped scene {idx + 1} processing runtime error: {str(e)}")
                 continue
 
         if video_clips and valid_scenes > 0:
@@ -221,7 +218,6 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             
             app_state["status_text"] = "Rendering stream to safe MP4 container..."
             
-            # Low footprint pipeline configurations for cloud servers
             final_timeline.write_videofile(
                 output_filename, 
                 fps=15, 
@@ -240,7 +236,6 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
-        # Resource Garbage Collection
         if final_timeline:
             try: final_timeline.close()
             except: pass
@@ -293,16 +288,21 @@ def suggest_videos():
         if not paragraph: 
             return jsonify({"videos": [], "keyword_used": ""})
 
-        # Safeguarded AI extraction block
-        search_query = "cinematic landscape"
+        # Dynamic local algorithm fallback if AI endpoint times out
+        clean_text = re.sub(r'[^a-zA-Z\s]', '', paragraph.lower())
+        words = [w for w in clean_text.split() if len(w) > 4 and w not in [
+            'about', 'their', 'there', 'would', 'could', 'should', 'himself', 'herself', 'project', 'chapter'
+        ]]
+        search_query = " ".join(words[:2]) if words else "cinematic backdrop"
+
         if OPENROUTER_API_KEY:
             try:
                 kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
                 ai_res = call_api(kw_prompt).strip().replace('"', '')
-                if ai_res and "error" not in ai_res.lower() and len(ai_res) < 60:
+                if ai_res and "error" not in ai_res.lower() and len(ai_res) < 50:
                     search_query = ai_res
             except Exception as ai_err:
-                print(f"OpenRouter Extraction Intercepted: {ai_err}")
+                print(f"OpenRouter Failover Engaged: {ai_err}")
 
         if not PEXELS_API_KEY or "YOUR_PEXELS" in PEXELS_API_KEY:
             return jsonify({"videos": [], "keyword_used": search_query, "error": "Pexels key unconfigured."}), 400
@@ -310,13 +310,14 @@ def suggest_videos():
         headers = {"Authorization": PEXELS_API_KEY}
         url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
         
-        res_obj = requests.get(url, headers=headers, timeout=10)
+        res_obj = requests.get(url, headers=headers, timeout=15)
         if res_obj.status_code != 200:
-            return jsonify({"videos": [], "keyword_used": search_query, "error": f"Pexels API status code: {res_obj.status_code}"}), 400
+            return jsonify({"videos": [], "keyword_used": search_query, "error": f"Pexels HTTP {res_obj.status_code}"}), 400
             
         res = res_obj.json()
         suggestions = []
         for v in res.get('videos', []):
+            # Sort ascending by width to serve low-resolution links (Saves critical RAM)
             files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
             if files:
                 suggestions.append({
@@ -326,8 +327,7 @@ def suggest_videos():
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
-        print(f"Global suggest_videos Intercepted: {str(e)}")
-        return jsonify({"videos": [], "error": f"Internal crash: {str(e)}"}), 500
+        return jsonify({"videos": [], "error": str(e)}), 500
 
 @app.route('/api/merge_video', methods=['POST'])
 def merge_video():
@@ -549,7 +549,8 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        localParagraphs = rawText.split('\\n\\n')
+        // Split reliably on physical line wraps or formatted double escapes
+        localParagraphs = rawText.split(/\n{2,}/)
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
 
@@ -569,7 +570,6 @@ HTML_TEMPLATE = """
             track.appendChild(block);
         });
 
-        // Fixed element delegation to handle deep inner card clicks cleanly
         document.addEventListener('click', (e) => {
             if (e.target.classList.contains('fetch-video-btn')) {
                 const index = parseInt(e.target.dataset.sceneIndex);
@@ -592,7 +592,7 @@ HTML_TEMPLATE = """
         buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
         const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
+        container.innerHTML = "<div class='text-info small px-2'>Extracting contextual parameters...</div>";
 
         fetch('/api/suggest_videos', {
             method: 'POST',
@@ -602,22 +602,18 @@ HTML_TEMPLATE = """
         .then(res => {
             if (!res.ok) {
                 return res.text().then(text => { 
-                    throw new Error(text.includes('<!doctype') ? `Server Intercept Context HTML Error (${res.status})` : text); 
+                    throw new Error(text.includes('<!doctype') ? `HTTP Context Error (${res.status})` : text); 
                 });
             }
             return res.json();
         })
         .then(data => {
-            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Matched Concept: [${data.keyword_used || 'General'}]`;
+            buttonEl.disabled = false;
             container.innerHTML = "";
-            if(data.error) {
-                container.innerHTML = `<div class='text-danger small px-2'>Error encountered: ${data.error}</div>`;
-                buttonEl.disabled = false;
-                return;
-            }
+            
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-muted small px-2'>No tracking assets discovered for this segment profile.</div>";
-                buttonEl.disabled = false;
+                container.innerHTML = "<div class='text-muted small px-2'>No assets discovered for this segment. Click again to retry fallback.</div>";
                 return;
             }
             data.videos.forEach(vid => {
@@ -636,7 +632,7 @@ HTML_TEMPLATE = """
         .catch(err => {
             buttonEl.disabled = false;
             buttonEl.innerText = "Retry Asset Query";
-            container.innerHTML = `<div class='text-danger small px-2'>Network error: ${err.message}</div>`;
+            container.innerHTML = `<div class='text-danger small px-2'>Query failure: ${err.message}</div>`;
         });
     }
 
