@@ -6,9 +6,9 @@ import asyncio
 import edge_tts
 import re
 import shutil
-from flask import Flask, render_template_string, request, jsonify, send_file
+from Flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -48,17 +48,25 @@ def init_db():
 init_db()
 
 # --- Core Helper Logics ---
-def call_api(prompt, tone="Cinematic"):
-    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
-    payload = {
-        "model": MODEL, 
-        "messages": [
-            {"role": "system", "content": "Professional non-fiction book author. No markdown formatting. Standard paragraphs only."},
-            {"role": "user", "content": prompt}
-        ]
-    }
-    response = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=360)
-    return response.json()["choices"][0]["message"]["content"]
+def call_api(prompt, tone="Cinematic", timeout=60):
+    """Network-hardened API call architecture with fallback handling"""
+    try:
+        headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
+        payload = {
+            "model": MODEL, 
+            "messages": [
+                {"role": "system", "content": "Professional non-fiction book author. No markdown formatting. Standard paragraphs only."},
+                {"role": "user", "content": prompt}
+            ]
+        }
+        response = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=timeout)
+        if response.status_code == 200:
+            res_json = response.json()
+            if "choices" in res_json and len(res_json["choices"]) > 0:
+                return res_json["choices"][0]["message"]["content"]
+        return "Error: Invalid API Response Structure"
+    except Exception as e:
+        return f"Error: {str(e)}"
 
 # --- Async TTS Worker ---
 async def generate_audio_async(text, voice_id, filename):
@@ -75,7 +83,10 @@ def run_outline_logic(topic, tone):
             "Format: Chapter X: [Chapter Title]\n- Sub-beat 1\n- Sub-beat 2...\n- Sub-beat 8\n"
             "Do NOT use markdown (* or #). Standard descriptive ebook format only."
         )
-        outline = call_api(prompt, tone)
+        outline = call_api(prompt, tone, timeout=120)
+        if "Error:" in outline:
+            raise Exception(outline)
+            
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("INSERT INTO project (topic, outline) VALUES (?, ?)", (topic, outline))
@@ -128,9 +139,11 @@ def run_chapter_logic(project_id, tone):
                 f"Narrative Status: {current_context}\n"
                 f"Write a 500-word, descriptive truth for this specific part of the story. "
             )
-            section_text = call_api(chunk_prompt, tone)
+            section_text = call_api(chunk_prompt, tone, timeout=180)
+            if "Error:" in section_text:
+                continue
             chapter_full_text += f"\n\n{section_text}"
-            current_context = call_api(f"Summarize the character's exact location and immediate concept state after this: {section_text[:1500]}", tone)
+            current_context = call_api(f"Summarize the character's exact location and immediate concept state after this: {section_text[:1500]}", tone, timeout=60)
 
         with get_db() as conn:
             cur = conn.cursor()
@@ -288,17 +301,19 @@ def suggest_videos():
         if not paragraph: 
             return jsonify({"videos": [], "keyword_used": ""})
 
-        # Dynamic local algorithm fallback if AI endpoint times out
+        # Local Parsing Engine Fallback Base Setup
         clean_text = re.sub(r'[^a-zA-Z\s]', '', paragraph.lower())
         words = [w for w in clean_text.split() if len(w) > 4 and w not in [
             'about', 'their', 'there', 'would', 'could', 'should', 'himself', 'herself', 'project', 'chapter'
         ]]
         search_query = " ".join(words[:2]) if words else "cinematic backdrop"
 
+        # Safe Contextual Parsing Block
         if OPENROUTER_API_KEY:
             try:
                 kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
-                ai_res = call_api(kw_prompt).strip().replace('"', '')
+                # Aggressive 3-second limit to completely protect synchronous HTTP stream stability
+                ai_res = call_api(kw_prompt, timeout=3).strip().replace('"', '')
                 if ai_res and "error" not in ai_res.lower() and len(ai_res) < 50:
                     search_query = ai_res
             except Exception as ai_err:
@@ -310,14 +325,13 @@ def suggest_videos():
         headers = {"Authorization": PEXELS_API_KEY}
         url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
         
-        res_obj = requests.get(url, headers=headers, timeout=15)
+        res_obj = requests.get(url, headers=headers, timeout=10)
         if res_obj.status_code != 200:
             return jsonify({"videos": [], "keyword_used": search_query, "error": f"Pexels HTTP {res_obj.status_code}"}), 400
             
         res = res_obj.json()
         suggestions = []
         for v in res.get('videos', []):
-            # Sort ascending by width to serve low-resolution links (Saves critical RAM)
             files = sorted(v.get('video_files', []), key=lambda x: x.get('width', 0))
             if files:
                 suggestions.append({
@@ -549,7 +563,6 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        // Patched: Double escaped backslash protects regex format from python compilation string degradation
         localParagraphs = rawText.split(/\\n{2,}/)
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
@@ -741,7 +754,7 @@ HTML_TEMPLATE = """
                 }
             })
             .catch(err => {
-                console.log("Failsafe Poller Caught Disconnect: ", err);
+                print("Failsafe Poller Caught Disconnect: ", err);
                 document.getElementById('statusBar').innerHTML = "<span class='text-danger'>⚠️ Connection timeout or capacity boundary exceeded. Checking cloud logs...</span>";
                 document.getElementById('btnOutline').disabled = false;
                 document.getElementById('btnChapter').disabled = false;
