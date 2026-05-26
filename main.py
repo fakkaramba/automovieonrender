@@ -8,7 +8,7 @@ import re
 import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -549,8 +549,8 @@ HTML_TEMPLATE = """
         const track = document.getElementById('storyboardTrack');
         track.innerHTML = "";
         
-        // Split reliably on physical line wraps or formatted double escapes
-        localParagraphs = rawText.split(/\n{2,}/)
+        // Patched: Double escaped backslash protects regex format from python compilation string degradation
+        localParagraphs = rawText.split(/\\n{2,}/)
             .map(p => p.trim())
             .filter(p => p.length > 10 && !p.startsWith('---'));
 
