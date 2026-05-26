@@ -8,8 +8,7 @@ import re
 import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
-import moviepy.video.fx as vfx
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -18,8 +17,6 @@ app.secret_key = "narrative_studio_pro_video_secret_key"
 DB_NAME = "narrative_studio_pro.db"
 OPENROUTER_API_KEY = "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"
 MODEL = "openrouter/auto"
-
-# Get a free API Key from https://www.pexels.com/api/
 PEXELS_API_KEY = "PyTGGQZpVAuZrGtC9nBlmua7HjTaQFmNw26nvMAgO4RV2DnNqYxZmJdG" 
 
 VOICE_MAP = {
@@ -152,7 +149,9 @@ def run_tts_logic(text, voice_name, project_id, view_mode):
         v_id = VOICE_MAP.get(voice_name, "en-US-AndrewNeural")
         filename = f"static/Story_{project_id}_Ch{view_mode}.mp3"
         os.makedirs("static", exist_ok=True)
-        asyncio.run(generate_audio_async(text, v_id, filename))
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(generate_audio_async(text, v_id, filename))
         app_state["status_text"] = f"Audio Exported: {filename}"
         app_state["last_generated_audio"] = filename
     except Exception as e:
@@ -184,7 +183,9 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
 
                 # 1. Generate Voiceover Audio Chunk
                 audio_path = f"{temp_dir}/audio_{idx}.mp3"
-                asyncio.run(generate_audio_async(paragraph_text, v_id, audio_path))
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                loop.run_until_complete(generate_audio_async(paragraph_text, v_id, audio_path))
 
                 # 2. Download Selected Video Asset
                 video_path = f"{temp_dir}/video_{idx}.mp4"
@@ -199,18 +200,18 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                     app_state["status_text"] = f"Video download failed for scene {idx + 1}: {str(e)}"
                     continue
 
-                # 3. Use Modern MoviePy v2 to Fit & Merge Audio with Video
+                # 3. Use MoviePy to Fit & Merge Audio with Video
                 try:
                     audio_clip = AudioFileClip(audio_path)
                     video_clip = VideoFileClip(video_path)
 
-                    # Seamlessly match durations using standard v2 syntax
+                    # Ensure video duration matches audio
                     if video_clip.duration < audio_clip.duration:
-                        video_clip = video_clip.with_effects([vfx.loop(duration=audio_clip.duration)])
+                        video_clip = video_clip.speedx(audio_clip.duration / video_clip.duration)
                     else:
-                        video_clip = video_clip.subclipped(0, audio_clip.duration)
+                        video_clip = video_clip.subclip(0, min(audio_clip.duration, video_clip.duration))
 
-                    video_clip = video_clip.with_audio(audio_clip)
+                    video_clip = video_clip.set_audio(audio_clip)
                     video_clips.append(video_clip)
                     valid_scenes += 1
                 except Exception as e:
@@ -227,16 +228,8 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 final_timeline = concatenate_videoclips(video_clips, method="compose")
                 output_filename = f"static/Rendered_Project_{project_id}.mp4"
                 
-                app_state["status_text"] = "Rendering MP4 video stream..."
-                final_timeline.write_videofile(
-                    output_filename, 
-                    fps=24, 
-                    codec="libx264", 
-                    audio_codec="aac", 
-                    verbose=False, 
-                    logger=None,
-                    preset="ultrafast"
-                )
+                app_state["status_text"] = "Rendering MP4 file (this may take a few minutes)..."
+                final_timeline.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
                 
                 app_state["status_text"] = f"Video Production Complete: {output_filename}"
                 app_state["last_generated_video"] = output_filename
@@ -248,7 +241,6 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
-        # Resource cleanup sequence
         try:
             if final_timeline:
                 try: 
@@ -306,20 +298,27 @@ def get_project():
 
 @app.route('/api/suggest_videos', methods=['POST'])
 def suggest_videos():
-    if PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
-        return jsonify({"error": "Pexels API Key missing from app.py"}), 400
+    if not PEXELS_API_KEY or PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
+        return jsonify({"videos": [], "error": "Pexels API Key missing or unconfigured."}), 400
         
     data = request.json
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
-    search_query = call_api(kw_prompt).strip().replace('"', '')
-
-    headers = {"Authorization": PEXELS_API_KEY}
-    url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
-    
     try:
+        kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
+        
+        try:
+            search_query = call_api(kw_prompt).strip().replace('"', '')
+            if not search_query or "error" in search_query.lower():
+                search_query = "cinematic landscape"
+        except Exception as ai_err:
+            print(f"OpenRouter Keyword Extraction Error: {ai_err}")
+            search_query = "cinematic landscape"
+
+        headers = {"Authorization": PEXELS_API_KEY}
+        url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
+        
         res = requests.get(url, headers=headers, timeout=10).json()
         suggestions = []
         for v in res.get('videos', []):
@@ -332,7 +331,8 @@ def suggest_videos():
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
-        return jsonify({"videos": [], "error": str(e)})
+        print(f"Global suggest_videos route crash: {str(e)}")
+        return jsonify({"videos": [], "error": f"Internal process crash: {str(e)}"}), 500
 
 @app.route('/api/merge_video', methods=['POST'])
 def merge_video():
@@ -427,8 +427,8 @@ HTML_TEMPLATE = """
         .main-display { background-color: rgba(0,0,0,0.4); color: #f1f1f1; font-family: monospace; font-size: 14px; min-height: 350px; }
         .status-bar { font-size: 13px; color: #b0b0b5; background-color: #0b0c10; padding: 8px 12px; border-radius: 4px; border-left: 4px solid #ff8000; }
         .paragraph-block { border-left: 3px solid #336699; padding-left: 10px; margin-bottom: 20px; background: #131520; padding: 15px; border-radius: 5px; }
-        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; position: relative; }
-        .video-preview-card.selected { border-color: #1a9966 !important; transform: scale(1.03); background-color: #112211 !important; }
+        .video-preview-card { cursor: pointer; border: 2px solid transparent; transition: all 0.2s; }
+        .video-preview-card.selected { border-color: #1a9966; transform: scale(1.03); }
     </style>
 </head>
 <body>
@@ -503,22 +503,6 @@ HTML_TEMPLATE = """
         document.getElementById('btnRenderVideo').addEventListener('click', compileFinalVideo);
 
         document.getElementById('projectSelector').addEventListener('change', loadProject);
-
-        // Fixed Event Delegation for dynamically populated elements
-        document.addEventListener('click', (e) => {
-            const fetchBtn = e.target.closest('.fetch-video-btn');
-            if (fetchBtn) {
-                const index = parseInt(fetchBtn.dataset.sceneIndex);
-                fetchVideoSuggestions(index, fetchBtn);
-                return;
-            }
-            const previewCard = e.target.closest('.video-preview-card');
-            if (previewCard) {
-                const sceneIndex = parseInt(previewCard.dataset.scene);
-                selectVideoClip(sceneIndex, previewCard);
-                return;
-            }
-        });
     });
 
     function loadProject() {
@@ -556,13 +540,9 @@ HTML_TEMPLATE = """
         if (mode === 'video') {
             document.getElementById('standardTextContainer').classList.add('d-none');
             document.getElementById('videoStudioContainer').classList.remove('d-none');
-            fetch(`/api/get_project?id=${currentProjectId}&view_mode=content`)
-                .then(res => res.json())
-                .then(data => {
-                    document.getElementById('topicInput').value = data.topic;
-                    document.getElementById('mainDisplay').value = data.content;
-                    buildStoryboardTrack(data.content);
-                });
+            currentViewMode = 'content'; 
+            loadProject();
+            currentViewMode = 'video';
         } else {
             document.getElementById('standardTextContainer').classList.remove('d-none');
             document.getElementById('videoStudioContainer').classList.add('d-none');
@@ -593,47 +573,72 @@ HTML_TEMPLATE = """
             `;
             track.appendChild(block);
         });
+
+        // Clear previous click listeners to prevent duplication bugs
+        document.querySelectorAll('.fetch-video-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                const index = parseInt(e.target.dataset.sceneIndex);
+                fetchVideoSuggestions(index, e.target);
+            });
+        });
     }
 
     function fetchVideoSuggestions(index, buttonEl) {
         buttonEl.disabled = true;
-        buttonEl.innerText = "Searching Pexels...";
+        buttonEl.innerText = "Searching Assets...";
         const paraText = localParagraphs[index];
         const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters...</div>";
+        container.innerHTML = "<div class='text-info small px-2'>Extracting visual keywords and crawling stock repository...</div>";
 
         fetch('/api/suggest_videos', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({ text: paraText })
         })
-        .then(res => res.json())
+        .then(res => {
+            if (!res.ok) {
+                return res.text().then(text => { 
+                    throw new Error(text.includes('<!doctype') ? `Server Error (${res.status}). Check backend log details.` : text); 
+                });
+            }
+            return res.json();
+        })
         .then(data => {
-            buttonEl.innerText = `Search Completed: [${data.keyword_used || 'General'}]`;
+            buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
+            
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Check your Pexels key config.</div>";
+                container.innerHTML = `<div class='text-danger small px-2'>No assets discovered. ${data.error ? 'Details: ' + data.error : 'Check your API token configuration.'}</div>`;
+                buttonEl.disabled = false;
                 return;
             }
+            
             data.videos.forEach(vid => {
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
                     <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
+                        <video src="${vid.download_url}" class="card-img-top" style="height: 100px; object-fit: cover;" autoplay muted loop playsinline></video>
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
                         <div class="p-1"><span class="small text-muted">Choose</span></div>
                     </div>
                 `;
+                
+                // Click choice assignment handler directly attached inside closure
+                col.querySelector('.video-preview-card').addEventListener('click', (e) => {
+                    const card = e.currentTarget;
+                    container.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
+                    card.classList.add('selected');
+                });
+                
                 container.appendChild(col);
             });
+        })
+        .catch(err => {
+            buttonEl.disabled = false;
+            buttonEl.innerText = "Retry Search";
+            container.innerHTML = `<div class='text-danger small px-2'>Failed to load: ${err.message}</div>`;
         });
-    }
-
-    function selectVideoClip(sceneIndex, cardElement) {
-        const parent = document.getElementById(`suggestions_${sceneIndex}`);
-        parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
-        cardElement.classList.add('selected');
     }
 
     function compileFinalVideo() {
