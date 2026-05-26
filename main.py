@@ -8,7 +8,7 @@ import re
 import shutil
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 app = Flask(__name__)
 app.secret_key = "narrative_studio_pro_video_secret_key"
@@ -197,10 +197,10 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 # 3. Use MoviePy with Strict Memory Safety Rules
                 audio_clip = AudioFileClip(audio_path)
                 
-                # target_resolution forces MoviePy to load the video at a low footprint
+                # Downscale resolution instantly upon loading to conserve cloud container RAM
                 video_clip = VideoFileClip(video_path, target_resolution=(360, 640))
 
-                # Match durations safely without using RAM-heavy speedx transformations
+                # Cut and align timeline without using RAM-heavy speedx calculations
                 if video_clip.duration > audio_clip.duration:
                     video_clip = video_clip.subclip(0, audio_clip.duration)
                 else:
@@ -211,17 +211,17 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
                 valid_scenes += 1
                 
             except Exception as e:
-                print(f"Skipped scene {idx + 1} due to resource error: {str(e)}")
+                print(f"Skipped scene {idx + 1} due to footprint safety safety: {str(e)}")
                 continue
 
         if video_clips and valid_scenes > 0:
-            app_state["status_text"] = "Compiling scenes into low-footprint timeline..."
+            app_state["status_text"] = "Compiling scenes into timeline matrix..."
             final_timeline = concatenate_videoclips(video_clips, method="compose")
             output_filename = f"static/Rendered_Project_{project_id}.mp4"
             
-            app_state["status_text"] = "Rendering stream to MP4 container..."
+            app_state["status_text"] = "Rendering stream to safe MP4 container..."
             
-            # Optimized encoding parameters explicitly designed for restricted cloud instances
+            # Low footprint pipeline configurations for cloud servers
             final_timeline.write_videofile(
                 output_filename, 
                 fps=15, 
@@ -235,12 +235,12 @@ def run_video_generation_pipeline(storyboard_data, voice_name, project_id):
             app_state["status_text"] = f"Video Production Complete: {output_filename}"
             app_state["last_generated_video"] = output_filename
         else:
-            app_state["status_text"] = "Pipeline Error: No clips were safely compiled."
+            app_state["status_text"] = "Pipeline Error: No scene clips could be safely compiled."
 
     except Exception as e:
         app_state["status_text"] = f"Render Pipeline Failure: {str(e)}"
     finally:
-        # Force-release all held hardware and memory locks
+        # Resource Garbage Collection
         if final_timeline:
             try: final_timeline.close()
             except: pass
@@ -287,27 +287,20 @@ def get_project():
 
 @app.route('/api/suggest_videos', methods=['POST'])
 def suggest_videos():
-    if not PEXELS_API_KEY or PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
-        return jsonify({"videos": [], "error": "Pexels API Key missing or unconfigured."}), 400
+    if PEXELS_API_KEY == "YOUR_PEXELS_FREE_API_KEY":
+        return jsonify({"error": "Pexels API Key missing from app.py"}), 400
         
     data = request.json
     paragraph = data.get('text', '').strip()
     if not paragraph: return jsonify({"videos": []})
 
-    try:
-        kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
-        
-        try:
-            search_query = call_api(kw_prompt).strip().replace('"', '')
-            if not search_query or "error" in search_query.lower():
-                search_query = "cinematic landscape"
-        except Exception as ai_err:
-            print(f"OpenRouter Keyword Extraction Error: {ai_err}")
-            search_query = "cinematic landscape"
+    kw_prompt = f"Extract exactly 2 precise search keywords representing visual concepts for stock video search from this paragraph. Separate keywords with a space only. Output nothing else: '{paragraph[:500]}'"
+    search_query = call_api(kw_prompt).strip().replace('"', '')
 
-        headers = {"Authorization": PEXELS_API_KEY}
-        url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
-        
+    headers = {"Authorization": PEXELS_API_KEY}
+    url = f"https://api.pexels.com/videos/search?query={search_query}&per_page=4&orientation=landscape"
+    
+    try:
         res = requests.get(url, headers=headers, timeout=10).json()
         suggestions = []
         for v in res.get('videos', []):
@@ -320,8 +313,7 @@ def suggest_videos():
                 })
         return jsonify({"videos": suggestions, "keyword_used": search_query})
     except Exception as e:
-        print(f"Global suggest_videos route crash: {str(e)}")
-        return jsonify({"videos": [], "error": f"Internal process crash: {str(e)}"}), 500
+        return jsonify({"videos": [], "error": str(e)})
 
 @app.route('/api/merge_video', methods=['POST'])
 def merge_video():
@@ -563,71 +555,58 @@ HTML_TEMPLATE = """
             track.appendChild(block);
         });
 
-        // Clear previous click listeners to prevent duplication bugs
-        document.querySelectorAll('.fetch-video-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
+        document.addEventListener('click', (e) => {
+            if (e.target.classList.contains('fetch-video-btn')) {
                 const index = parseInt(e.target.dataset.sceneIndex);
                 fetchVideoSuggestions(index, e.target);
-            });
+            }
+            if (e.target.classList.contains('video-preview-card')) {
+                const sceneIndex = parseInt(e.target.closest('div[id^="suggestions_"]').id.split('_')[1]);
+                selectVideoClip(sceneIndex, e.target);
+            }
         });
     }
 
     function fetchVideoSuggestions(index, buttonEl) {
         buttonEl.disabled = true;
-        buttonEl.innerText = "Searching Assets...";
+        buttonEl.innerText = "Searching Pexels...";
         const paraText = localParagraphs[index];
         const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small px-2'>Extracting visual keywords and crawling stock repository...</div>";
+        container.innerHTML = "<div class='text-info small px-2'>Extracting AI visual parameters and downloading previews...</div>";
 
         fetch('/api/suggest_videos', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({ text: paraText })
         })
-        .then(res => {
-            if (!res.ok) {
-                return res.text().then(text => { 
-                    throw new Error(text.includes('<!doctype') ? `Server Error (${res.status}). Check backend log details.` : text); 
-                });
-            }
-            return res.json();
-        })
+        .then(res => res.json())
         .then(data => {
             buttonEl.innerText = `Search Completed via matching: [${data.keyword_used || 'General'}]`;
             container.innerHTML = "";
-            
             if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = `<div class='text-danger small px-2'>No assets discovered. ${data.error ? 'Details: ' + data.error : 'Check your API token configuration.'}</div>`;
-                buttonEl.disabled = false;
+                container.innerHTML = "<div class='text-danger small px-2'>No assets discovered. Set API key or expand context parameters.</div>";
                 return;
             }
-            
             data.videos.forEach(vid => {
                 const col = document.createElement('div');
                 col.className = "col-3";
                 col.innerHTML = `
                     <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" data-scene="${index}">
-                        <video src="${vid.download_url}" class="card-img-top" style="height: 100px; object-fit: cover;" autoplay muted loop playsinline></video>
+                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
                         <span class="badge bg-secondary position-absolute top-0 start-0 m-1">ID: ${vid.id}</span>
-                        <div class="p-1"><span class="small text-muted">Choose</span></div>
+                        <div class="p-1"><span class="small text-muted">Click to Choose</span></div>
                     </div>
                 `;
-                
-                // Click choice assignment handler directly attached inside closure
-                col.querySelector('.video-preview-card').addEventListener('click', (e) => {
-                    const card = e.currentTarget;
-                    container.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
-                    card.classList.add('selected');
-                });
-                
                 container.appendChild(col);
             });
-        })
-        .catch(err => {
-            buttonEl.disabled = false;
-            buttonEl.innerText = "Retry Search";
-            container.innerHTML = `<div class='text-danger small px-2'>Failed to load: ${err.message}</div>`;
         });
+    }
+
+    function selectVideoClip(sceneIndex, element) {
+        const parent = document.getElementById(`suggestions_${sceneIndex}`);
+        parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
+        element.classList.add('selected');
+        element.setAttribute('data-selected-scene', 'true');
     }
 
     function compileFinalVideo() {
@@ -695,7 +674,12 @@ HTML_TEMPLATE = """
 
     function pollStatus() {
         fetch('/api/status')
-            .then(res => res.json())
+            .then(res => {
+                if (!res.ok) {
+                    throw new Error(`Server status returned ${res.status}`);
+                }
+                return res.json();
+            })
             .then(state => {
                 isProcessing = state.is_processing;
                 document.getElementById('statusBar').innerText = state.status_text;
@@ -724,6 +708,14 @@ HTML_TEMPLATE = """
                 } else {
                     if(currentProjectId && currentViewMode !== 'video') loadProject();
                 }
+            })
+            .catch(err => {
+                console.log("Failsafe Poller Caught Disconnect: ", err);
+                document.getElementById('statusBar').innerHTML = "<span class='text-danger'>⚠️ Server memory limit exceeded. Processing stopped. Try fewer or shorter scenes.</span>";
+                document.getElementById('btnOutline').disabled = false;
+                document.getElementById('btnChapter').disabled = false;
+                document.getElementById('btnTts').disabled = false;
+                document.getElementById('btnRenderVideo').disabled = false;
             });
     }
 
