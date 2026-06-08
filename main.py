@@ -459,7 +459,7 @@ HTML_TEMPLATE = """
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Narrative Memory Studio Pro (Ultra-Long)</title>
+    <title>fak(gift)</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
         body { background-color: #050508; color: #f1f1f5; font-family: sans-serif; }
@@ -477,7 +477,7 @@ HTML_TEMPLATE = """
 </head>
 <body>
 <div class="container pb-5">
-    <div class="text-center my-3"><h2 class="header-title">NARRATIVE MEMORY STUDIO PRO</h2></div>
+    <div class="text-center my-3"><h2 class="header-title">Fak Ai STUDIO PRO</h2></div>
     
     <div class="card p-3 mb-3">
         <div class="row g-2">
