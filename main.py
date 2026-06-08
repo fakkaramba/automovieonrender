@@ -12,7 +12,7 @@ from datetime import datetime
 from functools import wraps
 from flask import Flask, render_template_string, request, jsonify, send_file
 from docx import Document
-from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
+from moviepy import VideoFileClip, AudioFileClip, concatenate_videoclips
 
 # --- Logging Configuration ---
 logging.basicConfig(
