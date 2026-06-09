@@ -1004,32 +1004,37 @@ function fetchVideoSuggestions(index, buttonEl) {
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
         element.classList.add('selected');
     }
+function compileFinalVideo() {
+    if(!currentProjectId) return showError("Select a project first!");
 
-    function compileFinalVideo() {
-        if(!currentProjectId) return showError("Select a project first!");
-        
-        const storyboardArray = [];
-        const blocks = document.querySelectorAll('.paragraph-block');
-        
-        for(let i=0; i<blocks.length; i++) {
-            const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
-            if(!selectedClip) {
-                return showError(`Select video for Scene ${i+1}`);
-            }
-            storyboardArray.push({
-                text: localParagraphs[i],
-                video_url: selectedClip.getAttribute('data-url')
-            });
+    const storyboardArray = [];
+    const blocks = document.querySelectorAll('.paragraph-block');
+
+    for(let i=0; i<blocks.length; i++) {
+        // find a selected preview card inside this block (if any)
+        const selectedClip = blocks[i].querySelector('.video-preview-card.selected');
+        if(!selectedClip) {
+            // skip unselected scene (do not abort)
+            continue;
         }
-
-        const voice = document.getElementById('voiceSelector').value;
-        fetch('/api/merge_video', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ storyboard: storyboardArray, voice: voice, project_id: currentProjectId })
-        }).then(() => pollStatus());
+        storyboardArray.push({
+            text: localParagraphs[i],
+            video_url: selectedClip.getAttribute('data-url')
+        });
     }
 
+    if(storyboardArray.length === 0) {
+        return showError("No scenes selected. Choose at least one clip to render.");
+    }
+
+    const voice = document.getElementById('voiceSelector').value;
+
+    fetch('/api/merge_video', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ storyboard: storyboardArray, voice: voice, project_id: currentProjectId })
+    }).then(() => pollStatus());
+}
     function buildOutline() {
         const topic = document.getElementById('topicInput').value;
         if (!topic) return showError("Enter a topic");
