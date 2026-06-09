@@ -942,41 +942,63 @@ HTML_TEMPLATE = """
         });
     }
 
-    function fetchVideoSuggestions(index, buttonEl) {
-        buttonEl.disabled = true;
-        buttonEl.innerText = "🔄 Searching...";
-        const paraText = localParagraphs[index];
-        const container = document.getElementById(`suggestions_${index}`);
-        container.innerHTML = "<div class='text-info small'>⏳ Loading video previews...</div>";
+ // Replace existing fetchVideoSuggestions(...) implementation with this improved version
+function fetchVideoSuggestions(index, buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.innerText = "🔄 Searching...";
+    const paraText = localParagraphs[index];
+    const container = document.getElementById(`suggestions_${index}`);
+    container.innerHTML = "<div class='text-info small'>⏳ Loading video previews...</div>";
 
-        fetch('/api/suggest_videos', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ text: paraText })
-        })
-        .then(res => res.json())
-        .then(data => {
-            buttonEl.innerText = `✓ [${data.keyword_used || 'General'}]`;
-            container.innerHTML = "";
-            if(!data.videos || data.videos.length === 0) {
-                container.innerHTML = "<div class='text-danger small'>❌ No videos found</div>";
-                return;
-            }
-            data.videos.forEach(vid => {
-                const col = document.createElement('div');
-                col.className = "col-3";
-                col.innerHTML = `
-                    <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}">
-                        <img src="${vid.preview_image}" class="card-img-top" style="height: 100px; object-fit: cover;">
-                        <small class="text-muted">Click to select</small>
+    fetch('/api/suggest_videos', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ text: paraText })
+    })
+    .then(res => res.json())
+    .then(data => {
+        // Re-enable button so user can reload again
+        buttonEl.disabled = false;
+        buttonEl.innerText = `🔁 Refresh (${data.keyword_used || 'General'})`;
+        container.innerHTML = "";
+        if(!data.videos || data.videos.length === 0) {
+            container.innerHTML = "<div class='text-danger small'>❌ No videos found</div>";
+            return;
+        }
+
+        data.videos.forEach(vid => {
+            const col = document.createElement('div');
+            col.className = "col-3";
+            col.innerHTML = `
+                <div class="card bg-dark video-preview-card text-center" data-url="${vid.download_url}" style="padding:6px;">
+                    <!-- HTML5 video preview (poster uses Pexels preview image) -->
+                    <video class="w-100" src="${vid.download_url}" poster="${vid.preview_image}" style="height:120px; object-fit:cover; border-radius:6px;" preload="metadata" controls></video>
+                    <div class="d-flex justify-content-between align-items-center mt-2">
+                        <button class="btn btn-sm btn-outline-light select-scene-btn">Select</button>
+                        <a class="btn btn-sm btn-success" href="${vid.download_url}" target="_blank" rel="noopener" download>⬇️ Download</a>
                     </div>
-                `;
-                container.appendChild(col);
-            });
-        })
-        .catch(err => showError('Failed to fetch videos'));
-    }
+                </div>
+            `;
+            container.appendChild(col);
 
+            // wire selection handler immediately so selection is responsive
+            const selectBtn = col.querySelector('.select-scene-btn');
+            selectBtn.addEventListener('click', (ev) => {
+                // Deselect siblings
+                container.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
+                // select current card
+                const card = ev.currentTarget.closest('.video-preview-card');
+                card.classList.add('selected');
+            });
+        });
+    })
+    .catch(err => {
+        buttonEl.disabled = false;
+        buttonEl.innerText = "🔁 Retry";
+        container.innerHTML = "<div class='text-danger small'>Failed to fetch videos</div>";
+        console.error('suggest_videos fetch error', err);
+    });
+}
     function selectVideoClip(sceneIndex, element) {
         const parent = document.getElementById(`suggestions_${sceneIndex}`);
         parent.querySelectorAll('.video-preview-card').forEach(c => c.classList.remove('selected'));
