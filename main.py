@@ -117,13 +117,17 @@ init_db()
 # --- Core Helper Logics ---
 @retry_on_failure(max_retries=MAX_RETRIES)
 def call_api(prompt, tone="Cinematic", timeout=REQUEST_TIMEOUT):
-    """Network-hardened API call with retry logic"""
+    """Network-hardened API call with required headers and logging"""
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:5000",  # Required by OpenRouter
+        "X-Title": "AutoMovie App"                # Required by OpenRouter
     }
+    
+    # Switch 'openrouter/auto' to a specific model if it continues to fail
     payload = {
-        "model": MODEL,
+        "model": "meta-llama/llama-3.1-8b-instruct", 
         "messages": [
             {
                 "role": "system",
@@ -140,17 +144,22 @@ def call_api(prompt, tone="Cinematic", timeout=REQUEST_TIMEOUT):
             headers=headers,
             timeout=timeout
         )
+        
+        # This will raise an exception for 4xx/5xx errors
         response.raise_for_status()
+        
         result = response.json()
         
         if "choices" not in result or not result["choices"]:
-            raise ValueError("Invalid API response structure")
+            raise ValueError(f"Invalid API response structure: {result}")
         
         return result["choices"][0]["message"]["content"]
-    except requests.exceptions.Timeout:
-        logger.error(f"API timeout after {timeout}s")
+        
+    except requests.exceptions.HTTPError as e:
+        # This logs the specific error message from OpenRouter (e.g., 'Invalid Model', 'Insufficient Credits')
+        logger.error(f"API HTTP Error: {response.status_code} - {response.text}")
         raise
-    except requests.exceptions.RequestException as e:
+    except Exception as e:
         logger.error(f"API request failed: {str(e)}")
         raise
 
